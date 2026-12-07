@@ -1,0 +1,12 @@
+{
+  "preset": "psr12",
+  "exclude": [
+    "vendor",
+    "node_modules",
+    "dist",
+    "ServerManager/vendor",
+    "tests/upstream",
+    "tests/runtime",
+    ".local"
+  ]
+}

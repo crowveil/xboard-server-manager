@@ -1,0 +1,19 @@
+{
+  "name": "xboard-server-manager",
+  "private": true,
+  "description": "Development tools for XBoard Server Manager",
+  "author": "crowveil",
+  "license": "MIT",
+  "repository": "github:crowveil/xboard-server-manager",
+  "scripts": {
+    "test": "node --test tests/ui_dom.cjs tests/ui_operations.cjs",
+    "test:browser": "node tests/ui_browser.cjs",
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
+  },
+  "devDependencies": {
+    "jsdom": "26.1.0",
+    "playwright": "1.55.1",
+    "prettier": "3.6.2"
+  }
+}

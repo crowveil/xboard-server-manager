@@ -1,0 +1,17 @@
+{
+  "name": "服务器管理",
+  "code": "server_manager",
+  "version": "0.2.0",
+  "type": "feature",
+  "description": "管理节点位置、自有 SSH 主机与 Narwhal Cloud 承载机。",
+  "author": "crowveil",
+  "config": {
+    "console_url": {
+      "type": "string",
+      "default": "/plugins/server_manager/console.html",
+      "label": "管理控制台地址",
+      "readonly": true,
+      "description": "复制地址并使用同域 XBoard 管理员登录。"
+    }
+  }
+}
