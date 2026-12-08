@@ -4,6 +4,8 @@ use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
+use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use Plugin\ServerManager\Providers\NarwhalClient;
 use Plugin\ServerManager\Services\CarrierOperations;
 use Plugin\ServerManager\Services\CarrierProvisioner;
@@ -123,13 +125,16 @@ final class NarwhalTest extends ServerManagerTestCase
         Http::assertSentCount(1);
     }
 
-    public function testConfirmedPurchaseRequotesAndReconcilesByExactRemark(): void
+    #[TestWith([null])]
+    #[TestWith(['Half-Off'])]
+    public function testConfirmedPurchaseRequotesAndReconcilesByExactRemark(?string $coupon): void
     {
         $plan = ['id' => 'plan-fixture', 'price' => '1.50', 'allow_full_refund' => true, 'sold_out' => false, 'region' => 'fixture', 'traffic' => 5000];
         $wrap = fn ($data) => Http::response(['code' => 0, 'data' => $data]);
         Http::fake([
             self::URL.'/plans' => fn () => $wrap([$plan]),
             self::URL.'/plans/plan-fixture' => fn () => $wrap($plan),
+            self::URL.'/promo-codes/preview?*' => fn () => $wrap(['is_valid' => true, 'final_amount' => 0.75]),
             self::URL.'/vms/vm-fixture/port-forwards' => fn () => $wrap([['protocol' => 'tcp', 'guest_port' => 22, 'host_port' => 57891]]),
             self::URL.'/vms/vm-fixture' => fn () => $wrap(['id' => 'vm-fixture', 'remark' => 'xboard-op', 'plan_id' => 'plan-fixture', 'status' => 'running', 'auto_renew' => false, 'machine_entry_host' => 'entry.example.test', 'credentials' => ['username' => 'root', 'password' => 'FIXTURE_DETAIL_ONLY']]),
             self::URL.'/vms?*' => Http::sequence()->push(['code' => 0, 'data' => ['total' => 2, 'vms' => [['id' => 'not-this', 'remark' => 'xboard-op-extended']]]])->push(['code' => 0, 'data' => ['total' => 2, 'vms' => [['id' => 'vm-fixture', 'remark' => 'xboard-op', 'credentials' => ['password' => 'IGNORE_LIST_CREDENTIAL']]]]]),
@@ -143,9 +148,12 @@ final class NarwhalTest extends ServerManagerTestCase
             return self::FINGERPRINT;
         });
         $spec = ['source' => 'narwhal', 'plan_id' => 'plan-fixture', 'confirm_purchase' => true, 'quote' => ['price' => '1.5', 'currency' => 'USD', 'allow_full_refund' => true]];
+        if ($coupon !== null) {
+            $spec['quote'] = ['price' => '0.7500', 'original_price' => '1.50', 'coupon_code' => $coupon] + $spec['quote'];
+        }
         $checkpoint = $service->prepare($spec, ['operation_id' => 'op']);
         self::assertSame('purchase_submitting', $checkpoint['step']);
-        Http::assertSentCount(2);
+        Http::assertSentCount($coupon === null ? 2 : 3);
         $service->submitPurchase($spec, $checkpoint);
         $result = $service->prepare($spec, $checkpoint);
         self::assertSame('vm-fixture', $result['provider_vm_id']);
@@ -153,7 +161,52 @@ final class NarwhalTest extends ServerManagerTestCase
         self::assertCount(1, Http::recorded(fn (Request $req) => $req->method() === 'POST'));
         Http::assertSent(fn (Request $req) => $req->method() === 'POST' && $req->hasHeader('Authorization', 'Bearer FIXTURE_ONLY') && $req['remark'] === 'xboard-op' && $req['os_image'] === NarwhalClient::IMAGE && $req['auto_renew'] === false);
         Http::assertSent(fn (Request $req) => $req->url() === self::URL.'/plans/plan-fixture' && !$req->hasHeader('Authorization'));
+        $order = Http::recorded(fn (Request $req) => $req->method() === 'POST')->sole()[0]->data();
+        if ($coupon === null) {
+            self::assertArrayNotHasKey('promo_code', $order);
+        } else {
+            self::assertSame($coupon, $order['promo_code']);
+            $preview = Http::recorded(fn (Request $req) => str_starts_with($req->url(), self::URL.'/promo-codes/preview?'))->sole()[0];
+            parse_str(parse_url($preview->url(), PHP_URL_QUERY), $params);
+            self::assertSame(['code' => $coupon, 'plan_id' => 'plan-fixture', 'amount' => '1.50'], $params);
+            self::assertTrue($preview->hasHeader('Authorization', 'Bearer FIXTURE_ONLY'));
+        }
         Http::assertSent(fn (Request $req) => str_contains($req->url(), 'page=2'));
+    }
+
+    public static function couponPreviews(): array
+    {
+        return [
+            'free first month' => [['is_valid' => true, 'final_amount' => 0], '0'],
+            'documented amounts' => [['original_amount' => 1.5, 'discount_amount' => '0.41', 'final_amount' => 1.09], '1.09'],
+            'expired' => [['is_valid' => false, 'original_amount' => 1.5, 'discount_amount' => 1.5, 'final_amount' => 0], null],
+            'missing amount' => [['is_valid' => true], null],
+            'amount above price' => [['is_valid' => true, 'final_amount' => 1.51], null],
+            'wrong original amount' => [['is_valid' => true, 'original_amount' => 2, 'final_amount' => 1], null],
+            'unverified discount' => [['original_amount' => 1.5, 'discount_amount' => 0, 'final_amount' => 1.5], null],
+            'wrong total' => [['original_amount' => 1.5, 'discount_amount' => '0.5', 'final_amount' => 1.4], null],
+            'negative amount' => [['is_valid' => true, 'final_amount' => -1], null],
+            'invalid success flag' => [['is_valid' => 'false', 'final_amount' => 0], null],
+        ];
+    }
+
+    #[DataProvider('couponPreviews')]
+    public function testCouponPreviewValidatesProviderAmounts(array $preview, ?string $expected): void
+    {
+        $plan = ['id' => 'p', 'price_monthly' => 1.5, 'price' => 42, 'sold_out' => false, 'allow_full_refund' => true];
+        Http::fake([self::URL.'/plans/p' => Http::response(['code' => 0, 'data' => $plan]),
+            self::URL.'/promo-codes/preview?*' => Http::response(['code' => 0, 'data' => $preview])]);
+        try {
+            $quote = (new NarwhalClient('FIXTURE_ONLY'))->quote('p', 'HALF');
+            self::assertNotNull($expected, 'Invalid provider quote must fail');
+            self::assertSame($expected, $quote['price']);
+            self::assertSame('1.5', $quote['original_price']);
+        } catch (Failure $e) {
+            self::assertNull($expected, $e->getMessage());
+            self::assertContains($e->kind, ['COUPON_INVALID', 'COUPON_QUOTE_UNVERIFIED']);
+        }
+        Http::assertSentCount(2);
+        Http::assertNotSent(fn (Request $req) => $req->method() !== 'GET');
     }
 
     public function testTimeoutDoesNotExposeKeyOrResubmitDuringReconciliation(): void

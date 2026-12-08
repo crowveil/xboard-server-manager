@@ -413,6 +413,16 @@
     const columns = el('div', { class: 'sm-catalog-columns' }, regionPane, machinePane, planPane);
     const status = el('div', { role: 'status' }),
       quote = el('p', { class: 'sm-quote', 'aria-live': 'polite' });
+    const coupon = input('', { maxlength: 128 }),
+      applyCoupon = btn('核对优惠报价', checkCoupon, 'small'),
+      couponStatus = el('div', { role: 'status', class: 'sm-note' });
+    const couponFields = el(
+      'div',
+      { class: 'sm-coupon', hidden: true },
+      field('优惠码（可选）', coupon),
+      applyCoupon,
+      couponStatus,
+    );
     const back = btn(
       '返回地区',
       () => {
@@ -429,17 +439,22 @@
       status,
       columns,
       quote,
+      couponFields,
     );
     const directory = new Map();
     let region = null,
       selectedMachine = null,
       selectedPlan = null,
+      couponQuote = null,
+      couponRequest = 0,
       page = 0,
       generation = 0;
     const pageSize = 16;
     const contains = (value, query) =>
       value.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
     const available = (p) => !p.sold_out;
+    const couponReady = () =>
+      !coupon.value.trim() || couponQuote?.coupon_code === coupon.value.trim();
     const countries =
       typeof Intl.DisplayNames === 'function'
         ? new Intl.DisplayNames(['zh-CN'], { type: 'region', fallback: 'none' })
@@ -453,7 +468,50 @@
     function clearQuote() {
       selectedPlan = null;
       quote.textContent = '';
+      invalidateCoupon();
+    }
+    function invalidateCoupon() {
+      ++couponRequest;
+      couponQuote = null;
+      couponFields.hidden = !selectedPlan;
+      applyCoupon.disabled = !selectedPlan || !coupon.value.trim();
+      couponStatus.textContent = applyCoupon.disabled ? '' : '请先核对当前套餐的优惠报价。';
       catalog.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    coupon.addEventListener('input', invalidateCoupon);
+    async function checkCoupon() {
+      const code = coupon.value.trim();
+      if (!selectedPlan || !code || applyCoupon.disabled) return;
+      const version = ++couponRequest;
+      const plan = selectedPlan;
+      couponQuote = null;
+      applyCoupon.disabled = true;
+      couponStatus.textContent = '正在核对优惠报价…';
+      catalog.dispatchEvent(new Event('change', { bubbles: true }));
+      try {
+        const { quote } = await api(`providers/narwhal/plans/${id(plan.id)}/quote`, {
+          coupon_code: code,
+        });
+        if (version !== couponRequest || !catalog.isConnected) return;
+        if (
+          quote?.coupon_code !== code ||
+          quote.currency !== plan.currency ||
+          !/^\d+(?:\.\d+)?$/.test(quote.price) ||
+          !/^\d+(?:\.\d+)?$/.test(quote.original_price) ||
+          typeof quote.allow_full_refund !== 'boolean'
+        )
+          throw new Error('优惠报价不完整，请重新核对。');
+        couponQuote = quote;
+        couponStatus.textContent = `原价 ${quote.original_price} ${quote.currency} · 优惠后应付 ${quote.price} ${quote.currency}`;
+      } catch (error) {
+        if (version === couponRequest && catalog.isConnected)
+          K.clear(couponStatus, K.banner('bad', explain(error)));
+      } finally {
+        if (version === couponRequest && catalog.isConnected) {
+          applyCoupon.disabled = false;
+          catalog.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+      }
     }
     function layout() {
       catalog.dataset.step = selectedMachine ? 'plan' : region ? 'machine' : 'region';
@@ -637,7 +695,7 @@
               .querySelectorAll('.sm-plan-card .sm-catalog-choice')
               .forEach((b) => b.setAttribute('aria-pressed', String(b === pick)));
             quote.textContent = `已选 ${regionLabel(region)} / ${m.machine_name || '未命名母机'} / ${title} · ${price}`;
-            catalog.dispatchEvent(new Event('change', { bubbles: true }));
+            invalidateCoupon();
           },
           price,
           !available(p),
@@ -673,12 +731,13 @@
       else renderMachines();
       machineSearch.focus();
     });
-    function reset() {
+    function reset(keepCoupon = false) {
       ++generation;
       directory.clear();
       region = selectedMachine = null;
       page = 0;
       regionSearch.value = machineSearch.value = '';
+      if (!keepCoupon) coupon.value = '';
       clearQuote();
       K.clear(regions);
       K.clear(machines);
@@ -689,7 +748,7 @@
       layout();
     }
     async function reload() {
-      reset();
+      reset(true);
       const version = generation;
       refresh.disabled = true;
       K.clear(status, hint('正在读取独角鲸套餐目录…'));
@@ -719,7 +778,8 @@
       node: catalog,
       reset,
       reload,
-      ready: () => !!selectedPlan && !refresh.disabled,
+      invalidateCoupon,
+      ready: () => !!selectedPlan && !refresh.disabled && couponReady(),
       planMemory: () => selectedPlan?.ram_mb,
       read() {
         if (
@@ -729,14 +789,17 @@
           !selectedMachine?.plans.includes(selectedPlan)
         )
           throw new Error('请选择地区、母机和可用套餐，然后确认报价。');
+        if (!couponReady()) throw new Error('请先核对当前套餐的优惠报价。');
         return {
           source: 'narwhal',
           plan_id: String(selectedPlan.id),
-          quote: {
-            price: String(selectedPlan.price),
-            currency: selectedPlan.currency,
-            allow_full_refund: selectedPlan.allow_full_refund,
-          },
+          quote: coupon.value.trim()
+            ? couponQuote
+            : {
+                price: String(selectedPlan.price),
+                currency: selectedPlan.currency,
+                allow_full_refund: selectedPlan.allow_full_refund,
+              },
           confirm_purchase: true,
         };
       },
@@ -832,7 +895,9 @@
       planMemory: () => (kind.value === 'narwhal' ? catalog.planMemory() : null),
       canSubmit: () => kind.value !== 'narwhal' || catalog.ready(),
       reject(error) {
-        if (errCode(error) === 'PLAN_CHANGED' && kind.value === 'narwhal') void catalog.reload();
+        if (kind.value !== 'narwhal') return;
+        if (errCode(error) === 'PLAN_CHANGED') void catalog.reload();
+        else if (errCode(error) === 'COUPON_INVALID') catalog.invalidateCoupon();
       },
       async read() {
         if (kind.value === 'narwhal') return catalog.read();

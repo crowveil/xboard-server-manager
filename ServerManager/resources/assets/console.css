@@ -35,6 +35,18 @@
 .sm-quote {
   font-weight: 700;
 }
+.sm-coupon {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+.sm-coupon > .field {
+  width: min(100%, 16rem);
+}
+.sm-coupon > [role='status'] {
+  flex-basis: 100%;
+}
 .sm-runtime-note,
 .sm-load-summary {
   display: grid;

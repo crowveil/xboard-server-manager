@@ -162,6 +162,101 @@ test('报价变化后重新读取，必须重新确认才提交', async (t) => {
   assert.equal(second.body.carrier.quote.price, '1.35');
 });
 
+test('核对优惠不下单，换码后忽略迟到报价，明确提交当前折后价', async (t) => {
+  const quotePath = 'providers/narwhal/plans/plan-a/quote';
+  const quote = {
+    coupon_code: 'SAVE',
+    original_price: '1.20',
+    price: '0.90',
+    currency: 'USD',
+    allow_full_refund: true,
+  };
+  let release;
+  const api = mock(({ action, body }) => {
+    if (action !== quotePath) return null;
+    if (body.coupon_code === 'OLD')
+      return new Promise((resolve) => {
+        release = resolve;
+      });
+    if (body.coupon_code === 'BAD') return response({ error: '优惠码不适用于该套餐' }, 422);
+    return response({ quote });
+  });
+  const ui = boot(t, api);
+  await create(ui);
+  assert.equal(ui.label('优惠码（可选）'), undefined);
+  ui.set('承载来源', 'narwhal');
+  await selectMachine(ui);
+  await ui.click('选择套餐 经济实例');
+  ui.set('优惠码（可选）', 'OLD');
+  assert.ok(ui.button('购买套餐并部署').disabled);
+  await ui.click('核对优惠报价');
+  await waitFor(() => release);
+  ui.set('优惠码（可选）', 'BAD');
+  await ui.click('核对优惠报价');
+  await waitFor(() => ui.visible().textContent.includes('优惠码不适用于该套餐'));
+  assert.ok(ui.button('购买套餐并部署').disabled);
+  ui.set('优惠码（可选）', ' SAVE ');
+  await ui.click('核对优惠报价');
+  await waitFor(() => /优惠后应付 0\.90 USD/.test(ui.visible().textContent));
+  release(response({ quote: { ...quote, coupon_code: 'OLD', price: '0.01' } }));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.doesNotMatch(ui.visible().textContent, /0\.01/);
+  assert.equal(posts(api, 'locations').length, 0);
+  assert.deepEqual(
+    posts(api, quotePath).map((c) => c.body.coupon_code),
+    ['OLD', 'BAD', 'SAVE'],
+  );
+  await ui.click('购买套餐并部署');
+  const call = await waitFor(() => posts(api, 'locations')[0]);
+  assert.deepEqual(call.body.carrier, {
+    source: 'narwhal',
+    plan_id: 'plan-a',
+    quote,
+    confirm_purchase: true,
+  });
+});
+
+test('购机换机清除上一套餐的优惠报价，清空优惠码恢复目录价', async (t) => {
+  const quote = {
+    coupon_code: 'SAVE',
+    original_price: '2.75',
+    price: '1.75',
+    currency: 'USD',
+    allow_full_refund: false,
+  };
+  const api = mock(({ action }) =>
+    action === 'providers/narwhal/plans/plan-b/quote' ? response({ quote }) : null,
+  );
+  const ui = boot(t, api);
+  await ui.click('更多操作');
+  await ui.click('更换服务器');
+  ui.set('承载来源', 'narwhal');
+  await selectMachine(ui, '备用母机');
+  await ui.click('选择套餐 流量不限实例');
+  ui.set('优惠码（可选）', 'SAVE');
+  await ui.click('核对优惠报价');
+  await waitFor(() => !ui.button('购买套餐并换机').disabled);
+  await ui.click('选择母机 合成母机');
+  await ui.click('选择套餐 经济实例');
+  assert.ok(ui.button('购买套餐并换机').disabled);
+  assert.doesNotMatch(ui.visible().textContent, /优惠后应付/);
+  ui.set('优惠码（可选）', '');
+  assert.equal(ui.button('购买套餐并换机').disabled, false);
+  ui.set('承载来源', 'manual');
+  assert.equal(ui.label('优惠码（可选）'), undefined);
+  assert.equal(posts(api, 'locations/loc-a/switch').length, 0);
+  ui.set('承载来源', 'narwhal');
+  await selectMachine(ui, '备用母机');
+  await ui.click('选择套餐 流量不限实例');
+  ui.set('优惠码（可选）', 'SAVE');
+  await ui.click('核对优惠报价');
+  await waitFor(() => !ui.button('购买套餐并换机').disabled);
+  await ui.click('购买套餐并换机');
+  const call = await waitFor(() => posts(api, 'locations/loc-a/switch')[0]);
+  assert.equal(call.body.carrier.plan_id, 'plan-b');
+  assert.deepEqual(call.body.carrier.quote, quote);
+});
+
 test('云换机切换母机和地区会丢弃旧套餐，确认时只提交当前报价', async (t) => {
   const api = mock();
   const ui = boot(t, api);

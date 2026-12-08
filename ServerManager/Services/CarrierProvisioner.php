@@ -2,6 +2,7 @@
 
 namespace Plugin\ServerManager\Services;
 
+use Brick\Math\BigDecimal;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
 use Plugin\ServerManager\Providers\NarwhalClient;
@@ -62,7 +63,11 @@ class CarrierProvisioner
             }
             $this->checkQuote($spec);
 
-            return ['step' => 'purchase_submitting', 'remark' => $remark, 'plan_id' => $planId];
+            $pending = ['step' => 'purchase_submitting', 'remark' => $remark, 'plan_id' => $planId];
+            if (isset($spec['quote']['coupon_code'])) {
+                $pending['coupon_code'] = $spec['quote']['coupon_code'];
+            }
+            return $pending;
         }
         if (! in_array($step, ['purchase_submitting', 'purchase_reconciling', 'cloud_verify', 'reconcile'], true)) {
             throw new Failure('云订单步骤无法核验', 409, 'PURCHASE_UNCERTAIN');
@@ -107,22 +112,23 @@ class CarrierProvisioner
         if (($spec['source'] ?? null) !== 'narwhal' || ($spec['confirm_purchase'] ?? null) !== true
             || ($checkpoint['step'] ?? null) !== 'purchase_submitting'
             || ($checkpoint['plan_id'] ?? null) !== ($spec['plan_id'] ?? null)
+            || ($checkpoint['coupon_code'] ?? null) !== ($spec['quote']['coupon_code'] ?? null)
             || ! is_string($remark) || ! preg_match('/\Axboard-[a-zA-Z0-9_-]{1,64}\z/', $remark)) {
             throw new Failure('云订单尚未完成确认与持久化', 409, 'PURCHASE_UNCERTAIN');
         }
-        $this->narwhal->purchase($checkpoint['plan_id'], $remark);
+        $this->narwhal->purchase($checkpoint['plan_id'], $remark, $checkpoint['coupon_code'] ?? null);
     }
 
     private function checkQuote(array $spec): void
     {
-        $plan = $this->narwhal->plan((string) ($spec['plan_id'] ?? ''));
         $quote = $spec['quote'] ?? [];
+        $current = $this->narwhal->quote((string) ($spec['plan_id'] ?? ''), $quote['coupon_code'] ?? null);
         $price = $quote['price'] ?? null;
-        $normalize = static fn (string $v): string => str_contains($v, '.') ? rtrim(rtrim($v, '0'), '.') : $v;
-        if ($plan['sold_out'] || ! $plan['supports_image'] || ! is_string($price)
-            || $normalize($price) !== $normalize($plan['price']) || ($quote['currency'] ?? null) !== $plan['currency']
-            || ($quote['allow_full_refund'] ?? null) !== $plan['allow_full_refund']) {
-            throw new Failure('云套餐报价、库存或镜像可用性发生变化，请重新确认', 409, 'PLAN_CHANGED');
+        if (! is_string($price) || ! BigDecimal::of($current['price'])->isEqualTo($price)
+            || ($quote['currency'] ?? null) !== $current['currency'] || ($quote['allow_full_refund'] ?? null) !== $current['allow_full_refund']
+            || (isset($current['original_price']) && (! is_string($quote['original_price'] ?? null)
+                || ! BigDecimal::of($current['original_price'])->isEqualTo($quote['original_price'])))) {
+            throw new Failure('云套餐或优惠报价发生变化，请重新确认', 409, 'PLAN_CHANGED');
         }
     }
 

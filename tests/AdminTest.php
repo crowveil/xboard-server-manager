@@ -11,6 +11,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use Plugin\ServerManager\Plugin;
 use Plugin\ServerManager\Services\CarrierOperations;
 use Plugin\ServerManager\Services\ConsoleAssets;
@@ -356,20 +357,37 @@ final class AdminTest extends ServerManagerTestCase
         self::assertSame($expected, $requests);
     }
 
-    public function testCloudQuoteChangeAppearsOnAcceptedTaskAndDoesNotPurchase(): void
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testCloudQuoteChangeAppearsOnAcceptedTaskAndDoesNotPurchase(bool $coupon): void
     {
-        Http::fake(['https://api.fuckip.me/api/v1/plans/plan-fixture' => Http::response(['code' => 0, 'data' => [
+        $base = 'https://api.fuckip.me/api/v1';
+        Http::fake([$base.'/plans/plan-fixture' => Http::response(['code' => 0, 'data' => [
             'id' => 'plan-fixture', 'price' => '1.35', 'allow_full_refund' => true, 'sold_out' => false,
-        ]])]);
+        ]]), $base.'/promo-codes/preview?*' => Http::sequence()
+            ->push(['code' => 0, 'data' => ['is_valid' => true, 'final_amount' => 1.20]])
+            ->push(['code' => 0, 'data' => ['is_valid' => true, 'final_amount' => 1.25]])]);
+        $quote = ['price' => '1.20', 'currency' => 'USD', 'allow_full_refund' => true];
+        $path = 'providers/narwhal/plans/plan-fixture/quote';
+        self::assertSame(403, $this->dispatch('POST', $path, ['coupon_code' => 'X-15'])->getStatusCode());
+        Http::assertNothingSent();
         $this->auth->current = (object) ['is_admin' => true, 'banned' => false];
         self::assertSame(200, $this->dispatch('PATCH', 'control-settings', ['narwhal_api_key' => 'FIXTURE_ONLY'])->getStatusCode());
+        if ($coupon) {
+            $response = $this->dispatch('POST', $path, ['coupon_code' => 'X-15', 'amount' => 0]);
+            self::assertSame(200, $response->getStatusCode(), $response->getContent());
+            $quote = $response->getData(true)['quote'];
+            self::assertSame('1.2', $quote['price']);
+            self::assertSame('1.35', $quote['original_price']);
+            self::assertSame('X-15', $quote['coupon_code']);
+        }
         $template = \Plugin\ServerManager\Services\NodeTemplates::save(['name' => 'Quote template', 'entries' => [['label' => 'Node',
             'config' => ['type' => 'trojan', 'name' => 'Node', 'host' => '{{server_address}}', 'port' => '443', 'server_port' => 443, 'rate' => 1, 'protocol_settings' => ['network' => 'tcp']]]]]);
         $entry = \Plugin\ServerManager\Services\NodeTemplates::detail($template['id'])['entries'][0]['id'];
         $response = $this->dispatch('POST', 'locations', [
             'request_id' => (string) \Illuminate\Support\Str::uuid(), 'name' => 'Fixture location',
             'carrier' => ['source' => 'narwhal', 'plan_id' => 'plan-fixture', 'confirm_purchase' => true,
-                'quote' => ['price' => '1.20', 'currency' => 'USD', 'allow_full_refund' => true]],
+                'quote' => $quote],
             'deployment' => ['profile' => \Plugin\ServerManager\Services\Profiles::defaults(), 'node_plan' => [[
                 'template_id' => $template['id'], 'revision' => $template['revision'], 'entries' => [['entry_id' => $entry]],
             ]]],
@@ -377,7 +395,7 @@ final class AdminTest extends ServerManagerTestCase
         self::assertSame(202, $response->getStatusCode(), $response->getContent());
         $operation = $response->getData(true)['operation'];
         self::assertSame('queued', $operation['state']);
-        Http::assertNothingSent();
+        Http::assertSentCount($coupon ? 2 : 0);
         self::assertSame(1, $this->app->make(\Plugin\ServerManager\Services\CarrierOperations::class)->tick());
         $operation = $this->dispatch('GET', 'operations/'.$operation['id'])->getData(true)['operation'];
         self::assertSame('failed', $operation['state']);
@@ -385,7 +403,36 @@ final class AdminTest extends ServerManagerTestCase
         $location = $this->dispatch('GET', 'locations')->getData(true)['items'][0];
         self::assertSame($operation['location_id'], $location['id']);
         self::assertSame('failed', $location['operation_state']);
-        Http::assertSentCount(1);
+        Http::assertSentCount($coupon ? 4 : 1);
+        Http::assertNotSent(fn ($req) => $req->method() !== 'GET');
+    }
+
+    #[TestWith([['is_valid' => false], 'COUPON_INVALID'])]
+    #[TestWith([['is_valid' => true], 'COUPON_QUOTE_UNVERIFIED'])]
+    public function testSwitchStopsBeforePurchaseAndReportsTheCouponFailure(array $preview, string $expected): void
+    {
+        $this->carrier();
+        $this->auth->current = (object) ['is_admin' => true, 'banned' => false];
+        Store::put('provider.narwhal', ['api_key' => 'FIXTURE_ONLY']);
+        $base = 'https://api.fuckip.me/api/v1';
+        Http::fake([$base.'/plans/p' => Http::response(['code' => 0, 'data' => [
+            'id' => 'p', 'price_monthly' => 1, 'allow_full_refund' => false, 'sold_out' => false,
+        ]]), $base.'/promo-codes/preview?*' => Http::response(['code' => 0, 'data' => $preview])]);
+        $response = $this->dispatch('POST', 'locations/location/switch', [
+            'request_id' => (string) Str::uuid(), 'revision' => 1,
+            'carrier' => ['source' => 'narwhal', 'plan_id' => 'p', 'confirm_purchase' => true,
+                'quote' => ['original_price' => '1', 'price' => '0.5', 'coupon_code' => 'Half-Off', 'currency' => 'USD', 'allow_full_refund' => false]],
+        ]);
+        self::assertSame(202, $response->getStatusCode(), $response->getContent());
+        $operations = $this->app->make(CarrierOperations::class);
+        self::assertSame(1, $operations->tick());
+        $result = $operations->get($response->getData(true)['operation']['id']);
+        self::assertSame('failed', $result['state']);
+        self::assertSame($expected, $result['error']['code']);
+        self::assertStringContainsString('优惠', $result['error']['message']);
+        self::assertSame('carrier', DB::table('server_manager_hosts')->where('id', 'location')->value('instance_id'));
+        Http::assertSentCount(2);
+        Http::assertNotSent(fn ($req) => $req->method() !== 'GET');
     }
 
     public function testConsoleUrlIsReadOnlyAndNotStored(): void

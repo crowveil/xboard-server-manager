@@ -25,8 +25,8 @@ python3 tools/build.py --check --package
 
    | 字段              | 填写内容                                    |
    | ----------------- | ------------------------------------------- |
-   | `version`         | `0.2.0`                                     |
-   | `confirmation`    | `PUBLISH v0.2.0`                            |
+   | `version`         | `0.2.1`                                     |
+   | `confirmation`    | `PUBLISH v0.2.1`                            |
    | `expected_commit` | 已通过 Tests 的 `main` 提交的完整 40 位 SHA |
 
 3. Release 核对提交、版本、提交人及该提交最近一次 `main` 推送测试的结果，构建并校验附件。工作流创建标签和草稿，上传并重新下载附件核对 SHA-256，随后公开发布。管理员下载 `ServerManager-<版本>.zip`，开发者下载 `xboard-server-manager-<版本>-source.zip`，两个 ZIP 共用一份 `SHA256SUMS`。

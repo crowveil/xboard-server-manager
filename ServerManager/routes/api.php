@@ -24,6 +24,7 @@ Route::prefix('api/v1/server-manager/admin')
           Route::post('carriers/{id}/' . $method, [AdminController::class, $method]);
       }
       Route::get('providers/narwhal/plans', [AdminController::class, 'plans']);
+      Route::post('providers/narwhal/plans/{id}/quote', [AdminController::class, 'couponQuote']);
       Route::get('providers/narwhal/speedtest/nodes', [AdminController::class, 'speedTestNodes']);
       Route::post('providers/narwhal/machines/{id}/test-speed', [AdminController::class, 'testSpeed'])->whereUuid('id');
       Route::match(['get', 'patch'], 'control-settings', [AdminController::class, 'controlSettings']);

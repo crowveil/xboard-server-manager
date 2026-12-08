@@ -382,6 +382,14 @@ final class AdminController
         return $this->action(fn () => ['nodes' => app(NarwhalClient::class)->speedTestNodes()]);
     }
 
+    public function couponQuote(Request $request, string $id)
+    {
+        return $this->action(function () use ($request, $id) {
+            $input = $request->validate(['coupon_code' => 'required|string|max:128']);
+            return ['quote' => app(NarwhalClient::class)->quote($id, $input['coupon_code'])];
+        });
+    }
+
     public function testSpeed(Request $request, string $id)
     {
         return $this->action(function () use ($request, $id) {
@@ -505,7 +513,10 @@ final class AdminController
                     ];
                 } else {
                     $rules += ['carrier' => 'required|array:source,plan_id,quote,confirm_purchase', 'carrier.plan_id' => 'required|string|max:128',
-                      'carrier.quote' => 'required|array:price,currency,allow_full_refund', 'carrier.quote.price' => ['required', 'string', 'max:32', 'regex:/^\d+(?:\.\d+)?$/D'],
+                      'carrier.quote' => 'required|array:price,original_price,currency,allow_full_refund,coupon_code',
+                      'carrier.quote.price' => ['required', 'string', 'max:32', 'regex:/^\d+(?:\.\d+)?$/D'],
+                      'carrier.quote.original_price' => ['required_with:carrier.quote.coupon_code', 'string', 'max:32', 'regex:/^\d+(?:\.\d+)?$/D'],
+                      'carrier.quote.coupon_code' => 'required_with:carrier.quote.original_price|string|max:128',
                       'carrier.quote.currency' => ['required', 'regex:/^[A-Z]{3}$/D'], 'carrier.quote.allow_full_refund' => 'present|boolean', 'carrier.confirm_purchase' => 'required|boolean'];
                 }
             }

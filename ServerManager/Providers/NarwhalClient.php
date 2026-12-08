@@ -2,6 +2,7 @@
 
 namespace Plugin\ServerManager\Providers;
 
+use Brick\Math\BigDecimal;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
@@ -77,7 +78,7 @@ class NarwhalClient
 
     private function planRow(array $row): array
     {
-        $price = $row['price'] ?? $row['price_monthly'] ?? '';
+        $price = $row['price_monthly'] ?? $row['price'] ?? '';
         $currency = strtoupper((string) ($row['currency'] ?? 'USD'));
         if (! is_scalar($price) || ! preg_match('/\A\d+(?:\.\d+)?\z/', (string) $price)
             || ! preg_match('/\A[A-Z]{3}\z/', $currency) || ! is_bool($row['allow_full_refund'] ?? null)) {
@@ -149,6 +150,50 @@ class NarwhalClient
         }
 
         return $row;
+    }
+
+    public function quote(string $planId, ?string $couponCode = null): array
+    {
+        $plan = $this->plan($planId);
+        if ($plan['sold_out'] || ! $plan['supports_image']) {
+            throw new Failure('云套餐库存或镜像可用性发生变化，请重新选择', 409, 'PLAN_CHANGED');
+        }
+        $quote = ['price' => $plan['price'], 'currency' => $plan['currency'], 'allow_full_refund' => $plan['allow_full_refund']];
+        if ($couponCode === null) {
+            return $quote;
+        }
+        if ($couponCode === '' || trim($couponCode) !== $couponCode || mb_strlen($couponCode) > 128 || preg_match('/[\x00-\x1f\x7f]/', $couponCode)) {
+            throw new Failure('请输入有效的优惠码', 422, 'COUPON_INVALID');
+        }
+        $preview = $this->request('GET', '/promo-codes/preview', ['query' => [
+            'code' => $couponCode, 'plan_id' => $planId, 'amount' => $plan['price'],
+        ]]);
+        if (($preview['is_valid'] ?? null) === false) {
+            throw new Failure('该优惠码无效、已过期或不适用于所选套餐', 422, 'COUPON_INVALID');
+        }
+        $amount = self::previewAmount($preview['final_amount'] ?? null);
+        $original = self::previewAmount(array_key_exists('original_amount', $preview) ? $preview['original_amount'] : $plan['price']);
+        $discount = self::previewAmount($preview['discount_amount'] ?? null);
+        // The dashboard uses is_valid; the documented API can instead return the three amounts.
+        $valid = array_key_exists('is_valid', $preview) ? $preview['is_valid'] === true
+            : isset($preview['original_amount']) && $discount?->isPositive();
+        if (! $valid || $amount === null || $original === null || ! $original->isEqualTo($plan['price']) || $amount->isGreaterThan($original)
+            || (array_key_exists('discount_amount', $preview) && ($discount === null || ! $amount->plus($discount)->isEqualTo($original)))) {
+            throw new Failure('无法核实 Narwhal 优惠报价，请重新应用优惠码', 502, 'COUPON_QUOTE_UNVERIFIED');
+        }
+        $quote['original_price'] = $plan['price'];
+        $quote['price'] = (string) $amount;
+        $quote['coupon_code'] = $couponCode;
+        return $quote;
+    }
+
+    private static function previewAmount(mixed $amount): ?BigDecimal
+    {
+        if (! is_string($amount) && ! is_int($amount) && ! is_float($amount)) {
+            return null;
+        }
+        $amount = (string) $amount;
+        return strlen($amount) <= 32 && preg_match('/\A\d+(?:\.\d+)?\z/', $amount) ? BigDecimal::of($amount) : null;
     }
 
     private function cached(string $name, int $seconds, \Closure $load): array
@@ -235,14 +280,18 @@ class NarwhalClient
         return is_numeric($value) && is_finite((float) $value) && $value >= 0 && $value <= $max ? (float) $value : null;
     }
 
-    public function purchase(string $planId, string $remark): void
+    public function purchase(string $planId, string $remark, ?string $couponCode = null): void
     {
-        $this->request('POST', '/vms', ['json' => [
+        $order = [
             'plan_id' => $this->id($planId),
             'os_image' => self::IMAGE,
             'auto_renew' => false,
             'remark' => $remark,
-        ]], 'PURCHASE_UNCERTAIN');
+        ];
+        if ($couponCode !== null) {
+            $order['promo_code'] = $couponCode;
+        }
+        $this->request('POST', '/vms', ['json' => $order], 'PURCHASE_UNCERTAIN');
     }
 
     public function findByRemark(string $remark): array

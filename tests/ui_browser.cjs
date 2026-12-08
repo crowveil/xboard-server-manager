@@ -2,10 +2,23 @@
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const { chromium } = require('playwright');
-const { read, mock, url, token, machineA } = require('./ui_dom.cjs');
+const { read, mock, response, url, token, machineA } = require('./ui_dom.cjs');
 
 (async () => {
-  const api = mock();
+  const quotePath = 'providers/narwhal/plans/plan-a/quote';
+  const api = mock(({ action, method, body }) =>
+    action === quotePath && method === 'POST'
+      ? response({
+          quote: {
+            coupon_code: body.coupon_code,
+            original_price: '1.20',
+            price: '0.90',
+            currency: 'USD',
+            allow_full_refund: true,
+          },
+        })
+      : null,
+  );
   const portable = process.env.SM_CHROMIUM_MODULE ? require(process.env.SM_CHROMIUM_MODULE) : null;
   const browser = await chromium.launch(
     portable
@@ -143,6 +156,16 @@ const { read, mock, url, token, machineA } = require('./ui_dom.cjs');
       ['node-plans/preview'],
     );
     assert.match(await dialog.locator('.sm-quote').textContent(), /合成母机.*经济实例.*1\.20 USD/);
+    const coupon = dialog.getByLabel('优惠码（可选）');
+    const purchase = choice('购买套餐并部署');
+    await coupon.fill('SAVE');
+    assert.ok(await purchase.isDisabled());
+    await coupon.press('Enter');
+    assert.equal(api.calls.filter((c) => c.action === quotePath).length, 0);
+    await choice('核对优惠报价').click();
+    await dialog.getByText('原价 1.20 USD · 优惠后应付 0.90 USD').waitFor();
+    assert.ok(await purchase.isEnabled());
+    assert.ok(await noOverflow());
     assert.match(await planChoice.locator('..').textContent(), /支持早期全额退款/);
     assert.equal(
       api.calls.some((call) => call.action.includes('speedtest')),
@@ -160,7 +183,7 @@ const { read, mock, url, token, machineA } = require('./ui_dom.cjs');
     assert.ok(await create.evaluate((button) => document.activeElement === button));
     assert.deepEqual(
       api.calls.filter((c) => c.method === 'POST').map((c) => c.action),
-      ['node-plans/preview', `providers/narwhal/machines/${machineA}/test-speed`],
+      ['node-plans/preview', quotePath, `providers/narwhal/machines/${machineA}/test-speed`],
     );
     const expand = page.getByRole('button', { name: '更多操作', exact: true });
     await expand.focus();

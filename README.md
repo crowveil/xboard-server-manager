@@ -1,17 +1,17 @@
 # XBoard Server Manager
 
-Server Manager 0.2.0 让 XBoard 管理员在一个控制台接入自有 SSH 服务器或购买独角鲸云容器，部署 Xboard-Node，并按位置管理客户端收到的节点。例如「新加坡 01」可以提供「新加坡 01A」和「新加坡 01B」两个节点。以后换承载机时，可以沿用这些节点的名称、ID 和权限组。
+Server Manager 0.2.1 让 XBoard 管理员在一个控制台接入自有 SSH 服务器或购买独角鲸云容器，部署 Xboard-Node，并按位置管理客户端收到的节点。例如「新加坡 01」可以提供「新加坡 01A」和「新加坡 01B」两个节点。以后换承载机时，可以沿用这些节点的名称、ID 和权限组。
 
-本版针对 XBoard `cedar2025/Xboard@d826a3b` 构建，站点管理员已在此基线完成主站验收。维护范围为当前插件版本的安装与运行，历史版本的升级和数据迁移由使用者自行处理。[XBoard 基线提交](https://github.com/cedar2025/Xboard/commit/d826a3b32f73bde24acce2a3ab033c6538ce121d)
+本版针对 XBoard `cedar2025/Xboard@d826a3b` 构建。维护范围为当前插件版本的安装与运行，历史版本的升级和数据迁移由使用者自行处理。[XBoard 基线提交](https://github.com/cedar2025/Xboard/commit/d826a3b32f73bde24acce2a3ab033c6538ce121d)
 
 ## 第一次使用
 
-1. 在 XBoard 的插件管理中上传安装包 `ServerManager-0.2.0.zip` 并启用，复制插件配置里的管理控制台地址，用同域管理员账号打开。
+1. 在 XBoard 的插件管理中上传安装包 `ServerManager-0.2.1.zip` 并启用，复制插件配置里的管理控制台地址，用同域管理员账号打开。
 2. 在「设置与诊断」设置面板 HTTPS 地址和默认权限组。在「部署模板」准备一组节点，选好协议和内部监听端口。
-3. 在「节点部署 → 部署节点」创建位置，选择承载机、节点组合及适合内存的运行模板。使用独角鲸时，选择「购买套餐并部署」会发起真实订单。
+3. 在「节点部署 → 部署节点」创建位置，选择承载机、节点组合及适合内存的运行模板。购买独角鲸套餐时，可先输入商家优惠码并核对折后报价，再点「购买套餐并部署」。换机购买新套餐时也可使用优惠码。
 4. 在「位置清单 → 更多操作」核对心跳、监听和订阅入口，再用属于该权限组的客户端更新订阅并连接一次。
 
-部署步骤、证书私钥的保存位置和本版构建信息分别见[管理员教程](ServerManager/README.md)、[证书挂载、绑定与续期](ServerManager/docs/certificates.md)和[本版说明](docs/releases/v0.2.0.md)。
+部署步骤、证书私钥的保存位置和本版构建信息分别见[管理员教程](ServerManager/README.md)、[证书挂载、绑定与续期](ServerManager/docs/certificates.md)和[本版说明](docs/releases/v0.2.1.md)。
 
 ## 日常操作入口
 
