@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import sys
 import tempfile
+import time
 
 from publish import EMAIL, NAME, REPO, ROOT, PublishError, api_optional, configure_identity, gh, git, identity, remote
 
@@ -24,6 +25,41 @@ def resolve_tag(ref):
             break
         obj = json.loads(gh("api", f"repos/{REPO}/git/tags/{obj['sha']}").stdout)["object"]
     raise PublishError("Cannot resolve release tag.")
+
+
+def ensure_release_draft(tag, commit, existing, title, notes):
+    # gh release create --verify-tag reads repository.ref through GraphQL.
+    query = """query($owner: String!, $repo: String!, $ref: String!) {
+      repository(owner: $owner, name: $repo) {
+        ref(qualifiedName: $ref) { target { __typename oid } }
+      }
+    }"""
+    owner, repo = REPO.split("/")
+    missing_tag = f"tag {tag} doesn't exist in the repo {REPO}, aborting due to --verify-tag flag"
+    deadline = time.monotonic() + 30
+    for attempt in range(7):
+        response = gh("api", "graphql", "-f", f"query={query}", "-f", f"owner={owner}",
+                      "-f", f"repo={repo}", "-f", f"ref=refs/tags/{tag}")
+        ref = json.loads(response.stdout)["data"]["repository"]["ref"]
+        if ref is not None:
+            target = ref["target"]
+            sha = resolve_tag({"object": {"type": target["__typename"].lower(), "sha": target["oid"]}})
+            if sha != commit:
+                raise PublishError(f"Tag {tag} resolves to {sha}, expected {commit}.")
+            if existing is not None:
+                return existing
+            created = gh("release", "create", tag, "--repo", REPO, "--verify-tag", "--draft",
+                         "--title", title, "--notes-file", str(notes), check=False)
+            if created.returncode == 0:
+                return {"draft": True}
+            # Only this CLI preflight failure is known to precede draft creation.
+            if created.stderr.strip() != missing_tag:
+                raise PublishError(created.stderr.strip() or f"gh release create exited {created.returncode}.")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or attempt == 6:
+            break
+        time.sleep(min(5, remaining))
+    raise PublishError(f"Tag {tag} is still missing from GitHub's release lookup; rerun after it is visible.")
 
 
 def validate_request(env):
@@ -120,10 +156,7 @@ def release():
         remote(ROOT)
         git(ROOT, "tag", "--annotate", tag, "--message", f"XBoard Server Manager {version}", commit)
         git(ROOT, "push", "origin", f"refs/tags/{tag}:refs/tags/{tag}")
-    if existing is None:
-        gh("release", "create", tag, "--repo", REPO, "--verify-tag", "--draft",
-           "--title", f"XBoard Server Manager {version}", "--notes-file", str(notes))
-        existing = {"draft": True}
+    existing = ensure_release_draft(tag, commit, existing, f"XBoard Server Manager {version}", notes)
     dist = ROOT / "dist" / version
     assets = [dist / f"ServerManager-{version}.zip",
               dist / f"xboard-server-manager-{version}-source.zip", dist / "SHA256SUMS"]

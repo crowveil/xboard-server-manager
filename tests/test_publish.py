@@ -140,6 +140,14 @@ class PublishingFlowTests(GitSandbox):
 
     def gh(self, *args, check=True):
         self.calls.append(args)
+        if args[:2] == ("api", "graphql"):
+            self.assertIn(f"owner={publish.REPO.split('/')[0]}", args)
+            self.assertIn(f"repo={publish.REPO.split('/')[1]}", args)
+            name = next(a[4:] for a in args if a.startswith("ref=refs/tags/"))
+            sha = self.real_git(self.bare, "rev-parse", "--verify", name).stdout.strip()
+            kind = self.real_git(self.bare, "cat-file", "-t", sha).stdout.strip()
+            ref = {"target": {"oid": sha, "__typename": kind.capitalize()}}
+            return result(json.dumps({"data": {"repository": {"ref": ref}}}))
         if args[0] == "api":
             if "user" in args:
                 return result("crowveil\n")
@@ -333,6 +341,35 @@ class PublishingFlowTests(GitSandbox):
 
 
 class GuardTests(unittest.TestCase):
+    def test_tag_visibility_and_draft_creation_retries(self):
+        tag, commit = "v1.2.3", "a" * 40
+        def lookup(sha):
+            ref = {"target": {"__typename": "Commit", "oid": sha}} if sha else None
+            return result(json.dumps({"data": {"repository": {"ref": ref}}}))
+
+        cli_missing = result(code=1, stderr=f"tag {tag} doesn't exist in the repo {publish.REPO}, aborting due to --verify-tag flag")
+        cases = [
+            ("push not yet visible", [lookup(None), lookup(commit), result()], 1, 1, None),
+            ("CLI reads missing after preflight", [lookup(commit), cli_missing, lookup(commit), result()], 1, 2, None),
+            ("changed before retry", [lookup(commit), cli_missing, lookup("b" * 40)], 1, 1, "resolves to"),
+            ("incorrect target", [lookup("b" * 40)], 0, 0, "resolves to"),
+            ("lookup denied", [publish.PublishError("Forbidden")], 0, 0, "Forbidden"),
+            ("unknown creation outcome", [lookup(commit), result(code=1, stderr="network error")], 0, 1, "network error"),
+            ("lookup never visible", [lookup(None)] * 7, 6, 0, "still missing"),
+            ("CLI never sees tag", [lookup(commit), cli_missing] * 7, 6, 7, "still missing"),
+        ]
+        for name, responses, waits, creates, error in cases:
+            with self.subTest(name=name), patch.object(release, "gh", side_effect=responses) as gh, \
+                    patch.object(release.time, "sleep") as sleep:
+                if error:
+                    with self.assertRaisesRegex(publish.PublishError, error):
+                        release.ensure_release_draft(tag, commit, None, "Fixture", Path("notes"))
+                else:
+                    self.assertEqual(release.ensure_release_draft(tag, commit, None, "Fixture", Path("notes")), {"draft": True})
+                self.assertEqual(gh.call_count, len(responses))
+                self.assertEqual(sum(c.args[:2] == ("release", "create") for c in gh.call_args_list), creates)
+                self.assertEqual(sleep.call_count, waits)
+
     def test_wrong_account_stops_without_switching(self):
         with patch.object(publish, "gh", return_value=result("other\n")) as gh:
             with self.assertRaisesRegex(publish.PublishError, "不是 crowveil"):
