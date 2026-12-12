@@ -28,7 +28,7 @@ final class TemplateDeploymentTest extends ServerManagerTestCase
     {
         parent::setUp();
         Http::fake([]);
-        $this->machine = ServerMachine::create(['name' => 'Original', 'token' => 'FIXTURE_ORIGINAL', 'last_seen_at' => time() + 1]);
+        $this->machine = ServerMachine::create(['name' => 'Original', 'token' => 'FIXTURE_ORIGINAL', 'last_seen_at' => time()]);
         $this->carrier(machineId: $this->machine->id);
         DB::table('server_manager_hosts')->where('id', 'location')->update(['profile' => json_encode(Profiles::defaults())]);
         $this->old = $this->template('Original', [443, 445, 447]);
@@ -63,7 +63,7 @@ final class TemplateDeploymentTest extends ServerManagerTestCase
             'entries' => array_map(fn ($e) => ['entry_id' => $e['id']], NodeTemplates::detail($template['id'])['entries'])]];
     }
 
-    private function change(array $plan, bool $switch = false): array
+    private function change(array $plan, bool $switch = false, bool $heartbeat = true): array
     {
         $input = ['location_id' => 'location', 'revision' => Locations::row('location')->revision];
         if ($plan) {
@@ -73,8 +73,21 @@ final class TemplateDeploymentTest extends ServerManagerTestCase
             $input['carrier'] = ['source' => 'manual', 'entry_mode' => 'pinned', 'pinned_address' => 'next.example.test',
                 'fingerprint' => self::FINGERPRINT, 'connection' => ['host' => 'next-ssh.example.test', 'port' => 22, 'username' => 'root', 'password' => 'FIXTURE_ONLY']];
         }
+        if (!$switch) {
+            $this->machine->update(['last_seen_at' => time() - 5]);
+        }
         $op = $this->service->submit($switch ? 'switch' : 'deploy', (string) Str::uuid(), $input);
         $this->service->tick();
+        if (!$switch && $heartbeat) {
+            // Model an actual post-publication heartbeat, independent of the time taken to build the fixtures.
+            $waiting = $this->service->get($op['id']);
+            self::assertSame(['waiting', 'verify'], [$waiting['state'], $waiting['step']], json_encode($waiting));
+            $row = CarrierOperations::table()->where('id', $op['id']);
+            $published = Store::unpack($row->value('payload'))['publication']['time'];
+            $this->machine->update(['last_seen_at' => $published + 1]);
+            $row->update(['next_run_at' => 0]);
+            $this->service->tick();
+        }
         return $this->service->get($op['id']);
     }
 
@@ -184,7 +197,6 @@ final class TemplateDeploymentTest extends ServerManagerTestCase
         self::assertSame(0, CarrierOperations::table()->where('kind', 'cleanup')->count());
         $this->remote->listening = true;
         App\Services\ServerService::$usersByNode = [];
-        $this->machine->update(['last_seen_at' => time() + 5]);
         self::assertSame('succeeded', $this->change($this->next)['state']);
         self::assertSame('old.example.test', $new->fresh()->host);
         Http::assertNothingSent();
@@ -192,8 +204,7 @@ final class TemplateDeploymentTest extends ServerManagerTestCase
 
     public function testFailedAcceptanceRestoresOldServiceAndKeepsNewNodeDisabledForRetry(): void
     {
-        $this->machine->update(['last_seen_at' => time() - 5]);
-        $op = $this->change($this->next);
+        $op = $this->change($this->next, heartbeat: false);
         self::assertSame('verify', $op['step'], json_encode($op));
         $payload = Store::unpack(CarrierOperations::table()->where('id', $op['id'])->value('payload'));
         $payload['verify_started'] = time() - Worker::grace() - 2;
@@ -204,7 +215,6 @@ final class TemplateDeploymentTest extends ServerManagerTestCase
         self::assertSame([true, false], $this->flags($this->ids[1]));
         $nextId = DB::table('server_manager_node_bindings')->where('template_id', $this->next[0]['template_id'])->value('node_id');
         self::assertSame([false, false], $this->flags($nextId));
-        $this->machine->update(['last_seen_at' => time() + 5]);
         self::assertSame('succeeded', $this->change($this->next)['state']);
         self::assertSame([true, true], $this->flags($nextId));
         self::assertSame(4, DB::table('server_manager_node_bindings')->count());
