@@ -186,7 +186,12 @@
       content,
       actions: controls,
       wide: true,
-      onClose: () => focus?.isConnected && focus.focus(),
+      onClose: () => {
+        // Native dialogs restore focus before dispatching close. Respect subsequent navigation.
+        const active = document.activeElement;
+        if (focus?.isConnected && (active === document.body || node.dialog.contains(active)))
+          focus.focus();
+      },
     });
     const h = node.dialog.querySelector('h2');
     h.id = `sm-dialog-${++dialogId}`;

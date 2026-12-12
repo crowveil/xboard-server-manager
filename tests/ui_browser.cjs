@@ -181,7 +181,7 @@ const { read, mock, response, url, token, machineA, rebind } = require('./ui_dom
     assert.match(await dialog.locator('details[open]').textContent(), /23 ms.*丢包 0%/);
     assert.ok(await noOverflow());
     await page.keyboard.press('Escape');
-    await dialog.waitFor({ state: 'hidden' });
+    await page.locator('dialog').waitFor({ state: 'detached' });
     assert.ok(await create.evaluate((button) => document.activeElement === button));
     assert.deepEqual(
       api.calls.filter((c) => c.method === 'POST').map((c) => c.action),
@@ -239,13 +239,17 @@ const { read, mock, response, url, token, machineA, rebind } = require('./ui_dom
     await detail.getByText('收起说明', { exact: true }).click();
     assert.equal(await detail.locator('p').isVisible(), false);
     assert.ok(await noOverflow());
+    // Move focus after native dismissal but before the queued close handler runs.
+    await expand.evaluate((button) => {
+      document.addEventListener('close', () => button.focus(), { capture: true, once: true });
+    });
     await page.keyboard.press('Escape');
-    await replace.waitFor({ state: 'hidden' });
+    await page.locator('dialog').waitFor({ state: 'detached' });
+    assert.ok(await expand.evaluate((button) => document.activeElement === button));
     assert.equal(
       api.calls.filter((c) => c.method === 'POST' && c.action.startsWith('locations')).length,
       0,
     );
-    await expand.focus();
     await page.keyboard.press('Space');
     await region.waitFor({ state: 'hidden' });
     assert.equal(await expand.getAttribute('aria-expanded'), 'false');
