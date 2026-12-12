@@ -2,12 +2,14 @@
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const { chromium } = require('playwright');
-const { read, mock, response, url, token, machineA } = require('./ui_dom.cjs');
+const { read, mock, response, url, token, machineA, rebind } = require('./ui_dom.cjs');
 
 (async () => {
   const quotePath = 'providers/narwhal/plans/plan-a/quote';
-  const api = mock(({ action, method, body }) =>
-    action === quotePath && method === 'POST'
+  let returning = false;
+  const api = mock(({ action, method, body }) => {
+    if (returning && action === 'locations/loc-a' && method === 'GET') return response(rebind);
+    return action === quotePath && method === 'POST'
       ? response({
           quote: {
             coupon_code: body.coupon_code,
@@ -17,8 +19,8 @@ const { read, mock, response, url, token, machineA } = require('./ui_dom.cjs');
             allow_full_refund: true,
           },
         })
-      : null,
-  );
+      : null;
+  });
   const portable = process.env.SM_CHROMIUM_MODULE ? require(process.env.SM_CHROMIUM_MODULE) : null;
   const browser = await chromium.launch(
     portable
@@ -254,6 +256,23 @@ const { read, mock, response, url, token, machineA } = require('./ui_dom.cjs');
       await page.locator('.stat.lead').waitFor();
       assert.ok(await noOverflow(), title);
     }
+    await page.getByRole('button', { name: '修改设置', exact: true }).click();
+    const settings = page.getByRole('dialog', { name: '部署与云凭据' });
+    const restart = settings.getByLabel('独角鲸离线自动重启', { exact: true });
+    assert.ok(await restart.isChecked());
+    await restart.uncheck();
+    for (const width of [320, 1100]) {
+      await page.setViewportSize({ width, height: 844 });
+      assert.ok(await noOverflow());
+    }
+    await settings.getByRole('button', { name: '保存', exact: true }).click();
+    await settings.waitFor({ state: 'hidden' });
+    assert.equal(
+      api.calls.find((c) => c.action === 'control-settings' && c.method === 'PATCH').body
+        .narwhal_auto_restart,
+      false,
+    );
+    await page.setViewportSize({ width: 390, height: 844 });
     await page.getByRole('link', { name: '节点部署', exact: true }).click();
     await page.getByRole('button', { name: '更多操作', exact: true }).click();
     await page.getByRole('button', { name: '更换部署节点模板', exact: true }).click();
@@ -313,6 +332,35 @@ const { read, mock, response, url, token, machineA } = require('./ui_dom.cjs');
       id: 'light128',
       revision: 'light128-rev',
     });
+    returning = true;
+    await page.getByRole('link', { name: '全部承载机', exact: true }).click();
+    await page.getByRole('heading', { name: '承载机清单', exact: true }).waitFor();
+    await page.getByRole('button', { name: '切回旧机', exact: true }).click();
+    const back = page.getByRole('dialog', { name: '切回旧机', exact: true });
+    await back.getByRole('button', { name: '切回并保留当前机' }).waitFor();
+    const remove = back.getByLabel('旧机接管后删除换下的云实例');
+    const zero = back.getByLabel('可退金额为 0 时也永久删除该实例');
+    assert.equal(await remove.isChecked(), false);
+    assert.equal(await zero.count(), 0);
+    for (const width of [320, 390, 1100]) {
+      await page.setViewportSize({ width, height: 844 });
+      await remove.check();
+      assert.equal(await zero.isChecked(), false);
+      await zero.check();
+      await back.getByRole('button', { name: '切回，零退款也删除当前机' }).waitFor();
+      assert.ok(await noOverflow());
+      await remove.uncheck();
+    }
+    assert.equal(api.calls.filter((c) => c.action === 'locations/loc-a/switch').length, 0);
+    await remove.check();
+    await back.getByRole('button', { name: '切回，有退款才删除当前机' }).click();
+    await back.waitFor({ state: 'hidden' });
+    const switched = api.calls.filter((c) => c.action === 'locations/loc-a/switch');
+    assert.equal(switched.length, 1);
+    assert.deepEqual(switched[0].body.carrier, { source: 'retained', carrier_id: 'carrier-b' });
+    assert.equal(switched[0].body.current_carrier_id, 'carrier-a');
+    assert.equal(switched[0].body.retire_previous_cloud, true);
+    assert.equal(switched[0].body.confirm_zero_refund, false);
     assert.deepEqual(errors, []);
   } catch (error) {
     if (errors.length) console.error('浏览器错误：', errors);

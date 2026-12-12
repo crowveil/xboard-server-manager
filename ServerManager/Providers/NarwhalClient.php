@@ -348,6 +348,11 @@ class NarwhalClient
         ];
     }
 
+    public function restart(string $vmId): void
+    {
+        $this->request('POST', '/vms/'.$this->id($vmId).'/restart', [], 'RESTART_UNCERTAIN');
+    }
+
     private function mapping(mixed $row): array
     {
         if (! is_array($row)) {
@@ -412,7 +417,12 @@ class NarwhalClient
                 $eligible = false;
             }
         }
-        return ['refund_amount' => (string) $amount, 'eligible' => $eligible, 'days_remaining' => (int) ($data['days_remaining'] ?? 0)];
+        return [
+            'refund_amount' => (string) $amount,
+            'eligible' => $eligible,
+            'days_remaining' => (int) ($data['remaining_days'] ?? $data['days_remaining'] ?? 0),
+            'traffic_blocked' => ($data['traffic_blocked'] ?? false) === true,
+        ];
     }
 
     public function refund(string $vmId): void

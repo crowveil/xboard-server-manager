@@ -197,6 +197,39 @@ final class Locations
         return Instances::table()->where('id', $id)->first() ?? throw new Failure('承载机不存在', 404, 'CARRIER_NOT_FOUND');
     }
 
+    public static function cloudIdentity(object $carrier): array
+    {
+        return [
+            'id' => $carrier->id, 'machine_id' => (int) $carrier->native_machine_id, 'vm_id' => $carrier->provider_vm_id,
+            'order' => Store::unpack($carrier->snapshot)['provider_order'] ?? [],
+            'endpoint' => hash('sha256', $carrier->address.':'.$carrier->port),
+            'fingerprint' => $carrier->fingerprint, 'entry' => $carrier->entry_address,
+        ];
+    }
+
+    /** Capture the two assignments so a delayed switch cannot select another VM or Machine. */
+    public static function rebindIdentity(object $host, object $carrier, string $currentId): array
+    {
+        $machine = $carrier->native_machine_id ? ServerMachine::find($carrier->native_machine_id) : null;
+        $target = self::cloudIdentity($carrier);
+        if ($host->desired !== 'managed' || $host->instance_id !== $currentId || $carrier->id === $currentId
+            || $carrier->host_id !== $host->id || $carrier->source !== 'narwhal' || $carrier->lifecycle !== 'retained'
+            || !$carrier->provider_vm_id || empty($target['order']['remark']) || empty($target['order']['plan_id'])
+            || !$carrier->connection || !$carrier->fingerprint || !$machine?->is_active || $machine->notes !== 'ServerManager / '.$carrier->id
+            || Server::where('machine_id', $machine->id)->exists()
+            || Hosts::table()->where('instance_id', $carrier->id)->orWhere('machine_id', $machine->id)->orWhere('endpoint', $target['endpoint'])->exists()
+            || Instances::table()->where('id', '!=', $carrier->id)->where(function ($q) use ($machine, $carrier) {
+                $q->where('native_machine_id', $machine->id)->orWhere('provider_vm_id', $carrier->provider_vm_id)
+                    ->orWhere(fn ($endpoint) => $endpoint->where('address', $carrier->address)->where('port', $carrier->port)->where('lifecycle', '!=', 'archived'));
+            })->exists()) {
+            throw new Failure('无法核实保留的云承载机或其原生登记', 409, 'RETAINED_UNAVAILABLE');
+        }
+        if (CarrierOperations::unsettledOrders()->where('instance_id', $carrier->id)->where('step', 'refund_submitting')->exists()) {
+            throw new Failure('旧机已有删除请求，请先核实结果', 409, 'REFUND_UNCERTAIN');
+        }
+        return ['target' => $target, 'current' => $currentId, 'generation' => (int) $host->generation];
+    }
+
     public static function nodes(object $host, bool $lock = false)
     {
         $q = self::nodeQuery($host)->orderBy('id');
@@ -287,9 +320,11 @@ final class Locations
             self::available($r, (int) $operation->expected_revision, $operation->lease);
             $carrier = Instances::table()->where('id', $operation->instance_id)->lockForUpdate()->first();
             $machine = $carrier?->native_machine_id ? ServerMachine::find($carrier->native_machine_id) : null;
+            $rebind = $operation->kind === 'switch' && isset($p['rebind']);
             if (!$carrier || !$machine || !$machine->is_active || $carrier->host_id !== $r->id
                 || ($operation->kind === 'deploy' && ($carrier->lifecycle !== 'active' || $r->instance_id !== $carrier->id || (int) $r->machine_id !== (int) $machine->id))
-                || ($operation->kind !== 'deploy' && ($carrier->lifecycle !== 'candidate' || Server::where('machine_id', $machine->id)->exists()))
+                || ($rebind && self::rebindIdentity($r, $carrier, $p['current_carrier_id']) !== $p['rebind'])
+                || (!$rebind && $operation->kind !== 'deploy' && ($carrier->lifecycle !== 'candidate' || Server::where('machine_id', $machine->id)->exists()))
                 || Hosts::table()->where('id', '!=', $r->id)->whereIn('machine_id', array_filter([$machine->id, $r->machine_id]))->exists()) {
                 throw new Failure('承载机身份缺失或已变化', 409, 'NODE_BINDING_CHANGED');
             }
@@ -317,7 +352,7 @@ final class Locations
                 if ($r->instance_id) {
                     Instances::table()->where('id', $r->instance_id)->update(['lifecycle' => 'retained']);
                 }
-                Instances::table()->where('id', $carrier->id)->update(['lifecycle' => 'active']);
+                Instances::table()->where('id', $carrier->id)->update(['lifecycle' => 'active', 'ended_at' => null]);
                 Hosts::table()->where('id', $r->id)->update([
                     'machine_id' => $machine->id, 'instance_id' => $carrier->id, 'endpoint' => $endpoint,
                     'connection' => $carrier->connection, 'fingerprint' => $carrier->fingerprint, 'observed_fingerprint' => null,
@@ -366,6 +401,9 @@ final class Locations
             unset($plan);
             $created = NodeTemplates::applyLocked($r->id, $plans, $operation->lease, $selection['inactive'] ?? [], $p['runtime_choice']['profile'] ?? null);
             $p['publication'] = ['old' => $old, 'changed' => $changed, 'node_ids' => array_values(array_unique(array_merge(array_keys($before), array_column($created, 'id')))), 'time' => time()];
+            if ($rebind) {
+                $p['publication']['previous_heartbeat'] = (int) $machine->last_seen_at;
+            }
             if ($selection !== null) {
                 Store::put($suspendedKey, $suspended);
                 $after = self::memberSnapshot(self::row($r->id), true);
@@ -379,7 +417,8 @@ final class Locations
             unset($p['nodes'], $p['checkpoint']);
             Hosts::table()->where('id', $r->id)->update(['revision' => $r->revision + 1, 'updated_at' => time()]);
             CarrierOperations::table()->where('id', $operation->id)->where('lease', $operation->lease)->update([
-                'step' => 'verify', 'expected_revision' => $r->revision + 1, 'payload' => Store::pack($p), 'result' => json_encode(['node_ids' => $p['publication']['node_ids']]), 'updated_at' => time(),
+                'step' => 'verify', 'expected_revision' => $r->revision + 1, 'payload' => Store::pack($p),
+                'result' => json_encode(['node_ids' => $p['publication']['node_ids']] + json_decode($operation->result ?? '{}', true)), 'updated_at' => time(),
             ]);
             self::notify(array_unique(array_merge(array_keys($changed), array_column(array_filter($created, fn ($n) => $n['created']), 'id'))));
             return $p['publication'];

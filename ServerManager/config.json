@@ -1,7 +1,7 @@
 {
   "name": "服务器管理",
   "code": "server_manager",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "type": "feature",
   "description": "管理节点位置、自有 SSH 主机与 Narwhal Cloud 承载机。",
   "author": "crowveil",

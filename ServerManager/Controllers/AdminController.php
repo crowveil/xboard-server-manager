@@ -402,6 +402,7 @@ final class AdminController
     {
         return $this->action(fn () => Settings::control($r->isMethod('PATCH') ? $r->validate([
           'panel_url' => 'sometimes|required|string|max:1000', 'default_group_ids' => 'sometimes|array|max:500',
+          'narwhal_auto_restart' => 'sometimes|required|boolean:strict',
           'default_group_ids.*' => 'required|integer|min:1', 'narwhal_api_key' => ['sometimes', 'required', 'string', 'max:1024', 'regex:/^[!-~]+$/D'],
         ]) : null, NativeConfig::origin($r)));
     }
@@ -476,6 +477,25 @@ final class AdminController
             if (isset($target['location_id']) || in_array($kind, ['switch', 'deploy', 'entry', 'trust', 'cleanup'], true)) {
                 $rules['revision'] = 'required|integer|min:1';
             }
+            if ($kind === 'switch' && $r->input('carrier.source') === 'retained') {
+                $input = $r->validate($rules + [
+                    'carrier' => 'required|array:source,carrier_id',
+                    'carrier.source' => 'required|in:retained',
+                    'carrier.carrier_id' => ['required', 'string', 'regex:/^[a-f0-9]{32}$/D'],
+                    'current_carrier_id' => ['required', 'string', 'different:carrier.carrier_id', 'regex:/^[a-f0-9]{32}$/D'],
+                    'retire_previous_cloud' => 'sometimes|boolean:strict',
+                    'confirm_zero_refund' => 'sometimes|boolean:strict',
+                    'node_plan_mode' => 'missing', 'node_plan' => 'missing', 'runtime_template' => 'missing',
+                    'retire_cloud' => 'missing', 'deployment' => 'missing',
+                ]);
+                if (($input['confirm_zero_refund'] ?? false) && !($input['retire_previous_cloud'] ?? false)) {
+                    throw new Failure('必须先确认删除换下的云实例', 422, 'CONFIRM_REQUIRED');
+                }
+                $requestId = $input['request_id'];
+                unset($input['request_id']);
+                return ['operation' => app(CarrierOperations::class)->submit('switch', $requestId, $input + $target)];
+            }
+            $rules['confirm_zero_refund'] = 'missing';
             if ($kind === 'create') {
                 $rules += ['name' => 'required|string|max:120', 'deployment' => 'required|array:profile,node_plan', 'deployment.profile' => 'required|array'];
             }

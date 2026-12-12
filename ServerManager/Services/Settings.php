@@ -70,6 +70,9 @@ final class Settings
                 if (isset($input['default_group_ids'])) {
                     $settings['default_group_ids'] = self::groupIds($input['default_group_ids']);
                 }
+                if (isset($input['narwhal_auto_restart'])) {
+                    $settings['narwhal_auto_restart'] = (bool) $input['narwhal_auto_restart'];
+                }
                 Store::put('settings', $settings);
             });
         }
@@ -78,6 +81,7 @@ final class Settings
         return [
           'panel_url' => $settings['panel_url'] ?? (admin_setting('app_url', '') ?: $origin),
           'default_group_ids' => $settings['default_group_ids'] ?? [],
+          'narwhal_auto_restart' => $settings['narwhal_auto_restart'] ?? true,
           'groups' => \App\Models\ServerGroup::orderBy('id')->get(['id', 'name'])->toArray(),
           'narwhal' => ['configured' => !empty($account['api_key']), 'updated_at' => $account['updated_at'] ?? null],
         ];

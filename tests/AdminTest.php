@@ -143,6 +143,64 @@ final class AdminTest extends ServerManagerTestCase
         Http::assertNothingSent();
     }
 
+    public function testOnlyAnAdministratorCanChangeAutomaticRestartWithABoolean(): void
+    {
+        $path = 'control-settings';
+        $disable = ['narwhal_auto_restart' => false];
+        self::assertSame(403, $this->dispatch('PATCH', $path, $disable)->getStatusCode());
+        $this->auth->current = (object) ['is_admin' => true, 'banned' => false];
+        self::assertTrue($this->dispatch('GET', $path)->getData(true)['narwhal_auto_restart']);
+        self::assertFalse($this->dispatch('PATCH', $path, $disable)->getData(true)['narwhal_auto_restart']);
+        self::assertSame(422, $this->dispatch('PATCH', $path, ['narwhal_auto_restart' => '1'])->getStatusCode());
+        self::assertFalse($this->dispatch('PATCH', $path, ['default_group_ids' => []])->getData(true)['narwhal_auto_restart']);
+        self::assertTrue($this->dispatch('PATCH', $path, ['narwhal_auto_restart' => true])->getData(true)['narwhal_auto_restart']);
+        Http::assertNothingSent();
+    }
+
+    public function testReturningToARetainedVmRequiresBothIdentitiesAndExplicitDestructionConsent(): void
+    {
+        $path = 'locations/location/switch';
+        $current = str_repeat('a', 32);
+        $old = str_repeat('b', 32);
+        Store::put('provider.narwhal', ['api_key' => 'FIXTURE_ONLY']);
+        foreach ([$current, $old] as $index => $id) {
+            $machine = ServerMachine::create(['name' => 'Cloud', 'notes' => 'ServerManager / '.$id, 'token' => 'FIXTURE_'.$index]);
+            $this->carrier($id, machineId: $machine->id);
+            Instances::table()->where('id', $id)->update([
+                'source' => 'narwhal', 'lifecycle' => $index ? 'retained' : 'active', 'provider_vm_id' => 'vm-'.$index,
+                'address' => 'cloud-'.$index.'.example.test',
+                'snapshot' => Store::pack(['provider_order' => ['remark' => 'xboard-'.$index, 'plan_id' => 'plan-fixture']]),
+            ]);
+        }
+        $data = [
+            'request_id' => (string) Str::uuid(), 'revision' => 1, 'current_carrier_id' => $current,
+            'carrier' => ['source' => 'retained', 'carrier_id' => $old],
+            'retire_previous_cloud' => true, 'confirm_zero_refund' => true,
+        ];
+        self::assertSame(403, $this->dispatch('POST', $path, $data)->getStatusCode());
+        $this->auth->current = (object) ['is_admin' => true, 'banned' => false];
+        foreach ([
+            ['retire_previous_cloud' => false], ['confirm_zero_refund' => '1'], ['retire_previous_cloud' => 1],
+            ['current_carrier_id' => $old], ['current_carrier_id' => null], ['node_plan_mode' => 'replace'],
+            ['carrier' => $data['carrier'] + ['plan_id' => 'other']], ['retire_cloud' => ['allow_zero' => true]],
+        ] as $invalid) {
+            self::assertSame(422, $this->dispatch('POST', $path, $invalid + $data)->getStatusCode());
+        }
+        self::assertSame(409, $this->dispatch('POST', $path, ['current_carrier_id' => str_repeat('c', 32)] + $data)->getStatusCode());
+        self::assertSame(0, CarrierOperations::table()->count());
+        $response = $this->dispatch('POST', $path, $data);
+        self::assertSame(202, $response->getStatusCode(), $response->getContent());
+        $op = $response->getData(true)['operation'];
+        self::assertSame(['switch', 'queued', $old], [$op['kind'], $op['state'], $op['carrier_id']]);
+        self::assertTrue($op['result']['rebind']);
+        self::assertTrue($op['result']['confirm_zero_refund']);
+        self::assertStringNotContainsString('vm-0', $response->getContent());
+        self::assertSame($op, $this->dispatch('POST', $path, $data)->getData(true)['operation']);
+        self::assertSame(409, $this->dispatch('POST', $path, ['confirm_zero_refund' => false] + $data)->getStatusCode());
+        self::assertSame(1, CarrierOperations::table()->count());
+        Http::assertNothingSent();
+    }
+
     public function testAnAdministratorCanImportOneRedactedNodeEntry(): void
     {
         $node = Server::create([
@@ -318,12 +376,14 @@ final class AdminTest extends ServerManagerTestCase
         return [
             'zero amount' => ['0.00', true, false],
             'provider declined' => ['1.50', false, false],
+            'traffic blocked' => ['0', true, false, true],
+            'conflicting traffic preview' => ['1.50', true, false, true],
             'eligible positive refund' => ['1.50', true, true],
         ];
     }
 
     #[DataProvider('manualRefundPreviews')]
-    public function testManualRefundHonorsThePreviewForARetainedCloudCarrier(string $amount, bool $eligible, bool $shouldRefund): void
+    public function testManualRefundHonorsThePreviewForARetainedCloudCarrier(string $amount, bool $eligible, bool $shouldRefund, bool $blocked = false): void
     {
         $this->auth->current = (object) ['is_admin' => true, 'banned' => false];
         $this->carrier();
@@ -335,7 +395,7 @@ final class AdminTest extends ServerManagerTestCase
         ]);
         $path = 'https://api.fuckip.me/api/v1/vms/vm-fixture';
         Http::fake([
-            $path.'/refund-preview' => Http::response(['code' => 0, 'data' => ['can_refund' => $eligible, 'refund_amount' => $amount]]),
+            $path.'/refund-preview' => Http::response(['code' => 0, 'data' => ['can_refund' => $eligible, 'refund_amount' => $amount, 'traffic_blocked' => $blocked]]),
             $path => Http::response(['code' => 0, 'data' => ['id' => 'vm-fixture', 'plan_id' => 'plan-fixture', 'remark' => 'xboard-op']]),
         ]);
 
@@ -347,7 +407,7 @@ final class AdminTest extends ServerManagerTestCase
         self::assertSame(1, $service->tick());
         $operation = $service->get($response->getData(true)['operation']['id']);
         self::assertSame($shouldRefund ? 'succeeded' : 'failed', $operation['state']);
-        self::assertSame($shouldRefund ? null : 'REFUND_NOT_AVAILABLE', $operation['error']['code'] ?? null);
+        self::assertSame($shouldRefund ? null : ($blocked ? 'REFUND_TRAFFIC_BLOCKED' : 'REFUND_NOT_AVAILABLE'), $operation['error']['code'] ?? null);
         self::assertSame($shouldRefund ? 'archived' : 'retained', DB::table('server_manager_instances')->where('id', 'old-cloud')->value('lifecycle'));
         $requests = Http::recorded()->map(fn ($pair) => [$pair[0]->method(), $pair[0]->url()])->all();
         $expected = [['GET', $path], ['GET', $path.'/refund-preview']];

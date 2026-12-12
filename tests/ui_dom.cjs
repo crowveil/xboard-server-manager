@@ -27,6 +27,7 @@ const cloud = {
   name: '备用云实例',
   source: 'narwhal',
   lifecycle: 'retained',
+  native_machine_id: 19,
 };
 const location = {
   id: 'loc-a',
@@ -39,6 +40,13 @@ const location = {
   active_carrier_source: carrier.source,
   node_count: 1,
   enabled_node_count: 1,
+};
+const rebind = {
+  location: { ...location, active_carrier_source: 'narwhal' },
+  carriers: [
+    { ...carrier, source: 'narwhal', native_machine_id: 27 },
+    { ...cloud, name: carrier.name, ssh_host: 'retained.invalid' },
+  ],
 };
 const task = {
   id: 'task-a',
@@ -431,6 +439,7 @@ module.exports = {
   runtimeTemplates,
   loadAssessment,
   location,
+  rebind,
   carrier,
   assets,
   boot,

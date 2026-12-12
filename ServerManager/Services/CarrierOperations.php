@@ -73,7 +73,7 @@ final class CarrierOperations
             'location_id' => $op->host_id, 'carrier_id' => $op->instance_id, 'parent_id' => $op->parent_id,
             'created_at' => (int) $op->created_at, 'updated_at' => (int) $op->updated_at, 'finished_at' => $op->finished_at,
             'error' => $op->error_code ? ['code' => $op->error_code, 'message' => self::message($op->error_code)] : null,
-            'result' => $result === null ? null : array_intersect_key($result, self::result($op)) + self::result($op),
+            'result' => $result === null ? null : array_intersect_key($result, self::result($op) + ['rebind' => true, 'confirm_zero_refund' => true]) + self::result($op),
         ];
     }
 
@@ -99,6 +99,9 @@ final class CarrierOperations
             'PURCHASE_UNCERTAIN' => '下单结果待核对；重试只查询原订单，不会再次下单。',
             'REFUND_UNCERTAIN' => '退款结果待核对；重试只查询原实例是否已删除，不会再次退款。',
             'REFUND_NOT_AVAILABLE' => '供应商未提供可用的正额退款，旧云实例已保留。',
+            'REFUND_TRAFFIC_BLOCKED' => '供应商因流量使用量限制退款，已保留云实例。',
+            'RETAINED_UNAVAILABLE' => '无法核实旧机的订单、运行状态、入口或原生登记，请核对后重新切回。',
+            'RETIREMENT_CANCELLED' => '已申请重新绑定此承载机，原清理任务已取消。',
             'REFUND_PREVIEW_UNAVAILABLE' => '供应商退款预览暂时无法核实，旧云实例已保留，可重试。',
             'REFUND_IDENTITY_CHANGED' => '旧云实例或原订单的归属无法核实，已保留供核对。',
             'RETIREMENT_BLOCKED' => '旧承载或接管关系已变化，自动清理等待核对。',
@@ -141,10 +144,12 @@ final class CarrierOperations
 
     private static function insert(string $id, string $requestId, string $hash, string $kind, array $payload, ?object $host, ?string $carrier, ?string $parent = null): void
     {
+        $rebind = isset($payload['rebind']) || isset($payload['retire_cloud']['rebind']);
         self::table()->insert([
             'id' => $id, 'request_id' => $requestId, 'request_hash' => $hash, 'kind' => $kind,
             'host_id' => $host?->id, 'expected_revision' => $kind === 'upgrade' || ($kind === 'cleanup' && $parent) ? null : $host?->revision, 'instance_id' => $carrier,
             'parent_id' => $parent, 'state' => 'queued', 'step' => 'queued', 'payload' => Store::pack($payload),
+            'result' => $rebind ? json_encode(['rebind' => true, 'confirm_zero_refund' => $payload['retire_cloud']['allow_zero'] ?? false]) : null,
             'created_at' => time(), 'updated_at' => time(),
         ]);
     }
@@ -153,7 +158,7 @@ final class CarrierOperations
     {
         Validator::make(['request_id' => $requestId], ['request_id' => 'required|uuid'])->validate();
         // Retirement targets are derived exclusively from the location's current carrier.
-        unset($input['retire_cloud'], $input['runtime_choice']);
+        unset($input['retire_cloud'], $input['runtime_choice'], $input['rebind']);
         $requestId = strtolower($requestId);
         $hash = hash_hmac('sha256', json_encode(self::canonical([$kind, $input]), JSON_THROW_ON_ERROR), (string) config('app.key'));
         return Store::locked('carrier_submit', function () use ($kind, $requestId, $input, $hash) {
@@ -202,12 +207,36 @@ final class CarrierOperations
             if ($kind === 'switch' && !$host?->instance_id) {
                 throw new Failure('位置尚未部署', 409, 'NO_ACTIVE_CARRIER');
             }
+            $rebind = ($input['carrier']['source'] ?? null) === 'retained';
+            $allowZero = $input['confirm_zero_refund'] ?? false;
+            if (!is_bool($allowZero) || ($allowZero && (!$rebind || ($input['retire_previous_cloud'] ?? null) !== true))) {
+                throw new Failure('零额销毁只适用于已确认删除当前云机的切回操作', 422, 'CONFIRM_REQUIRED');
+            }
+            if ($rebind) {
+                if ($kind !== 'switch' || !isset($input['revision'], $input['current_carrier_id'], $input['carrier']['carrier_id'])
+                    || array_diff(array_keys($input['carrier']), ['source', 'carrier_id'])
+                    || array_intersect(array_keys($input), ['runtime_template', 'deployment', 'node_plan', 'node_plan_mode', 'carrier_id'])) {
+                    throw new Failure('切回旧机时须保留当前位置的节点与运行参数', 422, 'RETAINED_UNAVAILABLE');
+                }
+                $carrier = Locations::carrierRow($input['carrier']['carrier_id']);
+                $input['rebind'] = Locations::rebindIdentity($host, $carrier, $input['current_carrier_id']);
+                $current = $this->runtimeCarrier($host, $input['current_carrier_id']);
+                if (($input['retire_previous_cloud'] ?? false) === true && $current->source !== 'narwhal') {
+                    throw new Failure('仅允许删除换下的独角鲸实例', 422, 'RETIREMENT_BLOCKED');
+                }
+                // A previous owner may still have an unsubmitted cleanup awaiting manual review.
+                // Rebinding revokes that permission even if the switch subsequently fails.
+                self::table()->where('host_id', $host->id)->where('instance_id', $carrier->id)
+                    ->where('kind', 'cleanup')->where('state', 'needs_review')->where('step', '!=', 'refund_submitting')
+                    ->update(['state' => 'skipped', 'error_code' => 'RETIREMENT_CANCELLED', 'payload' => Store::pack([]), 'finished_at' => time(), 'updated_at' => time()]);
+            }
             if ($kind === 'switch' && ($input['retire_previous_cloud'] ?? null) === true) {
                 $previous = Locations::carrierRow($host->instance_id);
                 if ($previous->source === 'narwhal') {
                     $input['retire_cloud'] = [
                         'carrier_id' => $previous->id, 'vm_id' => $previous->provider_vm_id,
                         'order' => Store::unpack($previous->snapshot)['provider_order'] ?? null,
+                        'rebind' => $input['rebind']['target'] ?? null, 'allow_zero' => $allowZero,
                     ];
                 }
             }
@@ -232,7 +261,7 @@ final class CarrierOperations
             if ($confirmation && ($input[$confirmation] ?? null) !== true) {
                 throw new Failure('请明确确认此操作', 422, 'CONFIRM_REQUIRED');
             }
-            if (in_array($kind, ['create', 'switch'], true) && ($input['carrier']['source'] ?? null) === 'narwhal') {
+            if (in_array($kind, ['create', 'switch'], true) && in_array($input['carrier']['source'] ?? null, ['narwhal', 'retained'], true)) {
                 if (empty(Store::read('provider.narwhal')['api_key'])) {
                     throw new Failure('请先配置 Narwhal API 密钥', 422, 'PROVIDER_NOT_CONFIGURED');
                 }
@@ -452,6 +481,7 @@ final class CarrierOperations
             return;
         }
         $choice = $p['runtime_choice'] ?? null;
+        $rebind = isset($p['rebind']);
         $profile = $choice['profile'] ?? json_decode($host->profile, true, 64, JSON_THROW_ON_ERROR);
         if ($op->step === 'queued') {
             if ($choice) {
@@ -496,7 +526,7 @@ final class CarrierOperations
                     $ports[$node['server_port']] = true;
                 }
             }
-            $source = $p['carrier']['source'] ?? Locations::carrierRow($op->instance_id)->source;
+            $source = $rebind ? 'narwhal' : ($p['carrier']['source'] ?? Locations::carrierRow($op->instance_id)->source);
             foreach ($p['requirements'] as $requirement) {
                 $port = $requirement['guest_port'];
                 if (isset($ports[$port])) {
@@ -518,7 +548,7 @@ final class CarrierOperations
                 }
                 unset($keys[$key]);
             }
-            $op = $this->checkpoint($op, $p, $op->kind === 'deploy' ? 'mapping' : 'prepare');
+            $op = $this->checkpoint($op, $p, $op->kind === 'deploy' || $rebind ? 'mapping' : 'prepare');
         }
         if (in_array($op->step, ['prepare', 'purchase_submitting', 'purchase_reconciling', 'cloud_verify'], true)) {
             $op = $this->prepareCarrier($op, $host, $p);
@@ -528,6 +558,10 @@ final class CarrierOperations
         }
         $p = Store::unpack($op->payload);
         $carrier = Locations::carrierRow($op->instance_id);
+        if ($rebind && in_array($op->step, ['mapping', 'install'], true)
+            && Locations::rebindIdentity($host, $carrier, $p['current_carrier_id']) !== $p['rebind']) {
+            throw new Failure('保留的云实例已变化', 409, 'RETAINED_UNAVAILABLE');
+        }
         if ($op->step === 'mapping') {
             if (!$carrier->entry_address) {
                 throw new Failure('请先确认承载机的公网入口', 409, 'ENTRY_UNVERIFIED');
@@ -539,6 +573,9 @@ final class CarrierOperations
                     foreach ($r['transports'] as $transport) {
                         $requirements[] = ['transport' => $transport, 'guest_port' => $r['guest_port'], 'host_port' => (int) $r['preferred_port']];
                     }
+                }
+                if ($rebind) {
+                    $this->provisioner->checkRetained($carrier, $requirements);
                 }
                 $rows = $this->provisioner->ensureForwards($carrier, $requirements);
                 foreach ($p['requirements'] as $r) {
@@ -560,10 +597,13 @@ final class CarrierOperations
             $op = $this->checkpoint($op, $p, $op->kind === 'deploy' ? 'publish' : 'install');
         }
         if ($op->step === 'install') {
+            if ($rebind) {
+                $this->provisioner->checkRetained($carrier);
+            }
             if ($choice) {
                 Profiles::resolve($choice);
             }
-            $p['started_at'] = time();
+            $p['started_at'] = $rebind ? max(time(), (int) ServerMachine::findOrFail($carrier->native_machine_id)->last_seen_at) : time();
             $out = $this->install($op, $carrier, $profile, false);
             $p['installed_version'] = $out['version'];
             if ($choice) {
@@ -583,6 +623,9 @@ final class CarrierOperations
             $op = $this->checkpoint($op, $p, 'publish');
         }
         if ($op->step === 'publish') {
+            if ($rebind) {
+                $this->provisioner->checkRetained($carrier);
+            }
             if ($choice) {
                 Profiles::resolve($choice);
             }
@@ -597,7 +640,8 @@ final class CarrierOperations
             $machine = ServerMachine::find($carrier->native_machine_id);
             $retiring = $op->kind === 'switch' && isset($p['retire_cloud']);
             $replace = isset($p['publication']['selection']);
-            $after = ($retiring || $replace || $choice) ? $p['publication']['time'] : ($p['started_at'] ?? $op->created_at);
+            $strict = $retiring || $replace || $choice || $rebind;
+            $after = $strict ? max($p['publication']['time'], $p['publication']['previous_heartbeat'] ?? 0) : ($p['started_at'] ?? $op->created_at);
             if (!Worker::fresh($machine) || (int) $machine->last_seen_at <= $after) {
                 if (time() > $p['verify_started'] + Worker::grace()) {
                     throw new Failure('未收到本次部署的面板心跳', 409, 'HEARTBEAT_TIMEOUT');
@@ -605,17 +649,21 @@ final class CarrierOperations
                 $this->wait($op);
                 return;
             }
-            if ($carrier->source === 'narwhal') {
+            if ($rebind) {
+                $this->provisioner->checkRetained($carrier);
+            } elseif ($carrier->source === 'narwhal') {
                 $entry = $this->provisioner->entry($carrier);
                 if ($entry['entry_address'] !== $carrier->entry_address) {
                     throw new Failure('云公网入口在发布期间变化', 409, 'PORT_UNAVAILABLE');
                 }
             }
-            if ($retiring || $replace || $choice) {
+            if ($strict) {
                 $active = Locations::row($host->id);
                 $expectedNodes = $p['publication']['node_ids'];
                 if (!$machine->is_active || $active->instance_id !== $carrier->id || (int) $active->machine_id !== (int) $machine->id
-                    || $carrier->lifecycle !== 'active' || array_diff($expectedNodes, Locations::nodes($active)->modelKeys())) {
+                    || $carrier->lifecycle !== 'active' || array_diff($expectedNodes, Locations::nodes($active)->modelKeys())
+                    || ($rebind && ($active->desired !== 'managed' || Locations::cloudIdentity($carrier) !== $p['rebind']['target']
+                        || $machine->notes !== 'ServerManager / '.$carrier->id))) {
                     throw new Failure('新承载尚未接管原位置节点', 409, 'NODE_BINDING_CHANGED');
                 }
                 try {
@@ -640,6 +688,7 @@ final class CarrierOperations
                 }
                 if ($retiring) {
                     // After acceptance, retirement bookkeeping must never roll back the live switch.
+                    $p['retire_cloud']['generation'] = (int) Locations::row($op->host_id, true)->generation;
                     return $this->checkpoint($op, $p, 'accepted');
                 }
                 $this->markVersion($carrier, $p['installed_version'] ?? null);
@@ -648,11 +697,13 @@ final class CarrierOperations
             });
         }
         if ($op->step === 'accepted') {
-            DB::transaction(function () use ($op, $carrier, $p) {
+            DB::transaction(function () use ($op, $carrier) {
+                $p = Store::unpack($op->payload);
                 $host = Locations::row($op->host_id, true);
                 Locations::available($host, null, $op->lease);
                 $retire = $p['retire_cloud'];
                 if ($host->instance_id !== $carrier->id || $carrier->host_id !== $host->id
+                    || (isset($retire['generation']) && (int) $host->generation !== $retire['generation'])
                     || $retire['carrier_id'] !== $p['publication']['old']['instance_id'] || $retire['carrier_id'] === $carrier->id) {
                     throw new Failure('无法确认本次换下的旧承载', 409, 'RETIREMENT_BLOCKED');
                 }
@@ -1051,13 +1102,38 @@ final class CarrierOperations
                 return;
             }
             if ($p['mode'] === 'refund') {
-                $this->provisioner->checkRefund($carrier, $automatic);
+                $allowZero = $automatic && isset($p['retire_cloud']['rebind']) && ($p['retire_cloud']['allow_zero'] ?? false) === true;
+                if ($automatic) {
+                    $this->provisioner->checkRetirement($carrier, $allowZero);
+                } else {
+                    $this->provisioner->checkRefund($carrier);
+                }
                 if ($automatic && $op->step === 'queued') {
                     $this->provisioner->cleanup($carrier, 'remove_install');
                     $op = $this->checkpoint($op, $p, 'uninstalled');
-                    $this->provisioner->checkRefund($carrier, true);
+                    $this->provisioner->checkRetirement($carrier, $allowZero);
                 }
-                $op = $this->checkpoint($op, $p, 'refund_submitting');
+                if ($automatic && isset($p['retire_cloud']['rebind'])) {
+                    $host = Locations::row($op->host_id);
+                    Locations::available($host, null, $op->lease);
+                    $carrier = Locations::carrierRow($op->instance_id);
+                    $this->assertRetiredCloud($op, $host, $carrier, $p);
+                }
+                // Network checks can outlive the current assignment. Re-read and lock it at the point of commitment.
+                $op = DB::transaction(function () use ($op, $p, $carrier, $automatic) {
+                    $host = Locations::row($op->host_id, true);
+                    Locations::available($host, null, $op->lease);
+                    $target = Instances::table()->where('id', $carrier->id)->lockForUpdate()->first();
+                    if (!$target || $target->host_id !== $host->id || $target->source !== 'narwhal'
+                        || $target->lifecycle !== $carrier->lifecycle || $target->id === $host->instance_id
+                        || Locations::cloudIdentity($target) !== Locations::cloudIdentity($carrier)) {
+                        throw new Failure('待删除的云实例已改变', 409, 'RETIREMENT_BLOCKED');
+                    }
+                    if ($automatic) {
+                        $this->retirementAssignment($op, $host, $target, $p, true);
+                    }
+                    return $this->checkpoint($op, $p, 'refund_submitting');
+                });
             }
             $this->provisioner->cleanup($carrier, $p['mode']);
             $this->finishCleanup($op, $carrier, $p['mode'] === 'remove_install' && $carrier->source === 'narwhal' ? 'retained' : 'archived');
@@ -1085,6 +1161,20 @@ final class CarrierOperations
 
     private function assertRetiredCloud(object $op, object $host, object $carrier, array $p): void
     {
+        $new = $this->retirementAssignment($op, $host, $carrier, $p);
+        if (!$new) {
+            return;
+        }
+        if (!$this->listeners($new, $host->id, servingOnly: true)) {
+            throw new Failure('接管承载监听异常', 409, 'RETIREMENT_BLOCKED');
+        }
+        if (isset($p['retire_cloud']['rebind'])) {
+            $this->provisioner->checkRetained($new);
+        }
+    }
+
+    private function retirementAssignment(object $op, object $host, object $carrier, array $p, bool $lock = false): ?object
+    {
         $switch = self::row($op->parent_id);
         $retired = $p['retire_cloud'];
         if ($switch->kind !== 'switch' || $switch->state !== 'succeeded' || $switch->host_id !== $host->id
@@ -1102,20 +1192,26 @@ final class CarrierOperations
         }
         // Once deletion was submitted, retries only reconcile the exact old VM.
         if ($op->step === 'refund_submitting') {
-            return;
+            return null;
         }
-        $new = Locations::carrierRow($switch->instance_id);
-        $machine = $host->machine_id ? ServerMachine::find($host->machine_id) : null;
+        $new = Instances::table()->where('id', $switch->instance_id)->when($lock, fn ($q) => $q->lockForUpdate())->first();
+        $machine = ServerMachine::whereKey($host->machine_id)->when($lock, fn ($q) => $q->lockForUpdate())->first();
         $expectedNodes = self::present($switch)['result']['node_ids'];
-        if ($host->desired !== 'managed' || $host->instance_id !== $new->id || $new->lifecycle !== 'active' || $new->host_id !== $host->id
+        if (!$new || $host->desired !== 'managed' || $host->instance_id !== $new->id || $new->lifecycle !== 'active' || $new->host_id !== $host->id
+            || (isset($retired['generation']) && (int) $host->generation !== $retired['generation'])
             || (int) $new->native_machine_id !== (int) $host->machine_id || !$machine?->is_active || !Worker::fresh($machine)
-            || array_diff($expectedNodes, Locations::nodes($host)->modelKeys())
-            || !$this->listeners($new, $host->id, servingOnly: true)) {
+            || array_diff($expectedNodes, Locations::nodes($host, $lock)->modelKeys())) {
             throw new Failure('接管新机已变化或心跳过期', 409, 'RETIREMENT_BLOCKED');
+        }
+        if (isset($retired['rebind'])) {
+            if (Locations::cloudIdentity($new) !== $retired['rebind'] || $machine->notes !== 'ServerManager / '.$new->id) {
+                throw new Failure('接管旧机的身份已变化，已停止清理', 409, 'RETIREMENT_BLOCKED');
+            }
         }
         if (self::unsettledOrders()->where('instance_id', $carrier->id)->where('id', '!=', $op->id)->where('step', 'refund_submitting')->exists()) {
             throw new Failure('已有未确认的退款操作', 409, 'REFUND_UNCERTAIN');
         }
+        return $new;
     }
 
     private function finishCleanup(object $op, object $carrier, string $lifecycle): void

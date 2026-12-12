@@ -1937,6 +1937,108 @@
       'small danger',
     );
   }
+  function returnCarrierButton(c, location, refresh) {
+    if (
+      c.source !== 'narwhal' ||
+      c.lifecycle !== 'retained' ||
+      !c.native_machine_id ||
+      !c.location_id ||
+      (location &&
+        (location.id !== c.location_id ||
+          location.desired !== 'managed' ||
+          !location.active_carrier_id ||
+          location.active_carrier_id === c.id))
+    )
+      return null;
+    const button = btn(
+      '切回旧机',
+      () =>
+        load(button, async () => {
+          const { location: fresh, carriers = [] } = await get(locationPath(c.location_id));
+          if (!button.isConnected) return;
+          const current = carriers.find((item) => item.id === fresh.active_carrier_id);
+          const target = carriers.find((item) => item.id === c.id);
+          if (
+            fresh.id !== c.location_id ||
+            fresh.desired !== 'managed' ||
+            (location &&
+              (fresh.revision !== location.revision ||
+                fresh.active_carrier_id !== location.active_carrier_id)) ||
+            current?.location_id !== fresh.id ||
+            current.lifecycle !== 'active' ||
+            target?.location_id !== fresh.id ||
+            target.native_machine_id !== c.native_machine_id ||
+            target.source !== 'narwhal' ||
+            target.lifecycle !== 'retained'
+          )
+            throw new Error('位置或承载机状态已变更，请重新读取并核对两台机器。');
+          returnCarrierDialog(fresh, current, target, refresh);
+        }),
+      'small',
+    );
+    return button;
+  }
+  function returnCarrierDialog(location, current, target, refresh) {
+    const identifier = (c) => (c.native_machine_id ? '#' + c.native_machine_id : c.id);
+    const describe = (role, c) =>
+      stat(
+        role + ' · ' + sourceName(c.source),
+        identifier(c) + ' ' + (c.name || ''),
+        endpoint(c.ssh_host, c.ssh_port),
+      );
+    const remove = check(),
+      zero = check();
+    const canRemove = current.source === 'narwhal';
+    const disposition = el('div', { 'aria-live': 'polite' });
+    const { dialog } = formDialog(
+      '切回旧机',
+      stack(
+        hint(
+          `位置「${location.name}」将沿用当前节点和运行参数，无需购买套餐。公网入口和端口可能变化。提交后，旧机上待复核且尚未提交退款的清理任务会取消。`,
+        ),
+        grid(describe('当前使用，准备换下', current), describe('已保留，准备接管', target)),
+        canRemove ? field('旧机接管后删除换下的云实例', remove) : null,
+        disposition,
+      ),
+      operation(
+        `${locationPath(location.id)}/switch`,
+        () => ({
+          revision: location.revision,
+          current_carrier_id: current.id,
+          carrier: { source: 'retained', carrier_id: target.id },
+          retire_previous_cloud: canRemove && remove.checked,
+          confirm_zero_refund: canRemove && remove.checked && zero.checked,
+        }),
+        refresh,
+      ),
+      () =>
+        !remove.checked
+          ? '切回并保留当前机'
+          : zero.checked
+            ? '切回，零退款也删除当前机'
+            : '切回，有退款才删除当前机',
+    );
+    const update = () => {
+      zero.checked = false;
+      dialog.querySelector('button[type="submit"]').classList.toggle('danger-fill', remove.checked);
+      K.clear(
+        disposition,
+        remove.checked
+          ? stack(
+              K.banner(
+                'warn',
+                `旧机通过验证后，才会申请删除当前云实例 ${identifier(current)}。删除后数据无法恢复。默认仅在独角鲸确认有可退金额时删除。`,
+              ),
+              field('可退金额为 0 时也永久删除该实例', zero),
+            )
+          : hint(
+              canRemove ? '换下的云实例将保留，仍可能自动续费。' : '换下的自有 SSH 服务器将保留。',
+            ),
+      );
+    };
+    remove.addEventListener('change', update);
+    update();
+  }
   function carrierActions(c, active, refresh) {
     const current = c.lifecycle === 'active' || c.id === active?.active_carrier_id;
     const rev = c.revision ?? active?.revision;
@@ -2007,6 +2109,7 @@
             'small',
           )
         : null,
+      returnCarrierButton(c, active, refresh),
       !current && c.lifecycle !== 'archived' && c.ssh_port > 0 && rev != null
         ? btn('卸载', () => cleanup(false), 'small')
         : null,
@@ -2091,7 +2194,11 @@
                       }),
                     'small',
                   );
-                  return actions(b, removeRegistrationButton(c, update));
+                  return actions(
+                    b,
+                    returnCarrierButton(c, null, update),
+                    removeRegistrationButton(c, update),
+                  );
                 }),
               ],
               d.items || [],
@@ -2694,18 +2801,29 @@
       ),
     );
   }
-  const taskName = (o) =>
-    o.kind === 'cleanup' && o.parent_id ? '旧云机卸载与退款' : kindName(o.kind);
-  const stepName = (step) =>
+  const retirementName = (o) =>
+    !o.result?.rebind
+      ? '旧云机卸载与退款'
+      : o.result.confirm_zero_refund
+        ? '删除换下的云机（允许零退款）'
+        : '删除换下的云机（有退款才删除）';
+  const taskName = (o) => {
+    if (o.kind === 'cleanup' && o.parent_id) return retirementName(o);
+    if (o.kind === 'switch' && o.result?.rebind) return '切回旧机';
+    return kindName(o.kind);
+  };
+  const stepName = ({ step, result }) =>
     ({
+      queued: '初始检查',
       heartbeat: '等待首次心跳',
-      verify: '验证新机',
+      verify: result?.rebind ? '验证旧机接管' : '验证新机',
       prepare: '准备',
+      mapping: '核对端口转发',
       install: '安装程序',
       publish: '发布节点',
-      accepted: '新机已通过验证',
-      uninstalled: '已卸载旧机程序',
-      refund_submitting: '提交退款或核对结果',
+      accepted: result?.rebind ? '旧机已通过接管验证' : '新机已通过验证',
+      uninstalled: result?.rebind ? '已卸载换下机器的程序' : '已卸载旧机程序',
+      refund_submitting: result?.rebind ? '提交删除或核对结果' : '提交退款或核对结果',
       profile_backup: '备份当前运行参数',
       profile_apply: '应用运行参数',
       profile_verify: '验证程序与心跳',
@@ -2718,7 +2836,7 @@
       [
         col('任务', (o) => stack(taskName(o), hint(o.id))),
         col('状态', (o) => badge(o.state)),
-        col('步骤', (o) => stepName(o.step)),
+        col('步骤', stepName),
         col('更新时间', (o) => fmt.datetime(o.updated_at)),
         col('说明', (o) => (o.error ? messages[o.error.code] || o.error.message : '—')),
         col('操作', (o) => open(o)),
@@ -2738,7 +2856,7 @@
         K.clear(
           children,
           card(
-            first.kind === 'switch' ? '旧云机卸载与退款' : '子任务',
+            first.kind === 'switch' ? retirementName(first) : '子任务',
             stack(taskTable(d.items || [], taskButton(refresh)), pagination(d, updateChildren)),
           ),
         );
@@ -2752,7 +2870,7 @@
     function paint(o) {
       K.clear(
         contents,
-        actions(badge(o.state), hint(`${taskName(o)} · ${stepName(o.step)}`)),
+        actions(badge(o.state), hint(`${taskName(o)} · ${stepName(o)}`)),
         o.error ? K.banner('warn', messages[o.error.code] || o.error.message) : null,
         o.result ? el('pre', {}, json(o.result)) : null,
         actions(
@@ -2761,7 +2879,9 @@
             ? btn('重试任务', () =>
                 confirmed(
                   '恢复同一任务',
-                  '继续任务的安全阶段；状态不明的购买和退款只对账，不会再次下单或退款。',
+                  o.kind === 'cleanup' && o.result?.rebind && o.step !== 'refund_submitting'
+                    ? `继续执行「${retirementName(o)}」。核验通过后会永久删除换下的云实例，数据无法恢复。`
+                    : '状态不明的购买和退款只对账，不会再次下单或退款。其他任务将继续执行。',
                   '确认重试',
                   async () => {
                     accepted(await api(`${operationPath(o.id)}/retry`, {}));
@@ -2847,6 +2967,7 @@
   function settingsEditor(s, refresh) {
     const panel = input(s.panel_url || '', { type: 'url' });
     const key = secret();
+    const restart = check(s.narwhal_auto_restart !== false);
     const selected = new Set((s.default_group_ids || []).map(String));
     const groups = (s.groups || []).map((g) => [g, check(selected.has(String(g.id)))]);
     formDialog(
@@ -2861,6 +2982,12 @@
           ),
         ),
         field('独角鲸 API 密钥（留空不变）', key, '仅用于服务器端供应商调用，保存后不回显。'),
+        stack(
+          field('独角鲸离线自动重启', restart),
+          hint(
+            '连续两次巡检未收到心跳且 SSH 连接失败时，若独角鲸仍显示当前实例运行中，插件会通过云面板重启它。每次离线仅尝试一次，两次重启至少间隔 30 分钟。',
+          ),
+        ),
       ),
       async () => {
         try {
@@ -2868,6 +2995,7 @@
             'control-settings',
             {
               panel_url: panel.value.trim(),
+              narwhal_auto_restart: restart.checked,
               default_group_ids: groups
                 .filter(([, control]) => control.checked)
                 .map(([g]) => String(g.id)),
@@ -3047,6 +3175,7 @@
           grid(
             stat('面板 API 地址', s.panel_url || '未设置'),
             stat('云凭据', s.narwhal?.configured ? '已保存' : '未配置'),
+            stat('独角鲸离线自动重启', s.narwhal_auto_restart === false ? '已关闭' : '已开启'),
           ),
           hint(`默认权限组：${groupNames.join('、') || '未设置'}。只影响以后创建的节点。`),
         ),

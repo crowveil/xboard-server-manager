@@ -143,11 +143,7 @@ class CarrierProvisioner
                 || ! in_array(['transport' => 'tcp', 'guest_port' => 22, 'host_port' => (int) ($connection['port'] ?? 0)], $live, true)) {
                 throw new Failure('云端实例归属或 SSH 转发未能核验，保留原公网入口', 409, 'PORT_UNAVAILABLE');
             }
-            foreach ($this->forwardTable()->where('instance_id', $carrier->id)->whereIn('state', ['active', 'unknown', 'reserved', 'submitting', 'removing'])->get() as $row) {
-                if ($row->state !== 'active' || ! in_array($this->mapping($row), $live, true)) {
-                    throw new Failure('云端既有转发未能通过核验，保留原公网入口', 409, 'PORT_UNAVAILABLE');
-                }
-            }
+            $this->verifyRegisteredForwards($carrier, $live);
         } else {
             $address = $carrier->entry_mode === 'pinned'
                 ? self::address($carrier->pinned_address)
@@ -155,6 +151,42 @@ class CarrierProvisioner
         }
 
         return ['entry_address' => $address];
+    }
+
+    private function verifyRegisteredForwards(object $carrier, array $live, array $pending = []): void
+    {
+        foreach ($this->forwardTable()->where('instance_id', $carrier->id)->whereIn('state', ['active', 'unknown', 'reserved', 'submitting', 'removing'])->get() as $row) {
+            // During mapping, ensureForwards must reconcile a lost response before the strict install check.
+            if ($row->state !== 'active' && isset($pending[$row->transport][(int) $row->guest_port])) {
+                continue;
+            }
+            if ($row->state !== 'active' || ! in_array($this->mapping($row), $live, true)) {
+                throw new Failure('云端既有转发未能通过核验，保留原公网入口', 409, 'PORT_UNAVAILABLE');
+            }
+        }
+    }
+
+    public function checkRetained(object $carrier, array $mappingRequirements = []): void
+    {
+        $order = Store::unpack($carrier->snapshot)['provider_order'] ?? null;
+        if ($carrier->source !== 'narwhal' || !in_array($carrier->lifecycle, ['retained', 'active'], true)
+            || !$carrier->provider_vm_id || empty($order['remark']) || empty($order['plan_id'])) {
+            throw new Failure('缺少可复核的旧机订单', 409, 'RETAINED_UNAVAILABLE');
+        }
+        $vm = $this->narwhal->vm($carrier->provider_vm_id);
+        if ($vm['status'] !== 'running' || !$this->matchesOrder($carrier, $vm)
+            || self::address($vm['entry_address']) !== $carrier->entry_address) {
+            throw new Failure('旧机运行状态、订单或入口不匹配', 409, 'RETAINED_UNAVAILABLE');
+        }
+        $live = $this->narwhal->forwards($vm['id']);
+        if (!self::matchesCloudSsh($carrier, $vm, $live)) {
+            throw new Failure('旧机 SSH 入口或指纹不符', 409, 'RETAINED_UNAVAILABLE');
+        }
+        $pending = [];
+        foreach ($mappingRequirements as $requirement) {
+            $pending[$requirement['transport']][$requirement['guest_port']] = true;
+        }
+        $this->verifyRegisteredForwards($carrier, $live, $pending);
     }
 
     public function ensureForwards(object $carrier, array $requirements): array
@@ -409,6 +441,19 @@ class CarrierProvisioner
 
     public function checkRefund(object $carrier, bool $automatic = false): void
     {
+        $this->verifyRefund($carrier, $automatic, false);
+    }
+
+    public function checkRetirement(object $carrier, bool $allowZero): void
+    {
+        if ($carrier->source !== 'narwhal' || $carrier->lifecycle !== 'retained') {
+            throw new Failure('仅可清理已换下的云实例', 409, 'RETIREMENT_BLOCKED');
+        }
+        $this->verifyRefund($carrier, true, $allowZero);
+    }
+
+    private function verifyRefund(object $carrier, bool $automatic, bool $allowZero): void
+    {
         $vm = $this->narwhal->vm($carrier->provider_vm_id);
         $order = Store::unpack($carrier->snapshot)['provider_order'] ?? null;
         if (($automatic && (! $order || empty($order['remark']) || empty($order['plan_id']))) || ! $this->matchesOrder($carrier, $vm)) {
@@ -422,20 +467,28 @@ class CarrierProvisioner
             }
             throw $e;
         }
-        if (! $preview['eligible'] || ! preg_match('/[1-9]/', $preview['refund_amount'])) {
+        $positive = preg_match('/[1-9]/', $preview['refund_amount']) === 1;
+        if (($preview['traffic_blocked'] ?? false) && (!$allowZero || $positive)) {
+            throw new Failure('供应商因流量使用量限制退款', 409, 'REFUND_TRAFFIC_BLOCKED');
+        }
+        if ($positive ? !$preview['eligible'] : !$allowZero) {
             throw new Failure('供应商未提供可用的正额退款', 409, 'REFUND_NOT_AVAILABLE');
         }
-        if (! $automatic) {
-            return;
-        }
-        $connection = Store::unpack($carrier->connection);
-        $ssh = ['transport' => 'tcp', 'guest_port' => 22, 'host_port' => (int) ($connection['port'] ?? 0)];
-        if (self::address($vm['entry_address']) !== ($connection['host'] ?? null) ||
-            ($vm['ssh_port'] && $vm['ssh_port'] !== $ssh['host_port']) ||
-            ($vm['fingerprint'] !== '' && ! hash_equals($carrier->fingerprint, $vm['fingerprint'])) ||
-            ! in_array($ssh, $this->narwhal->forwards($vm['id']), true)) {
+        if ($automatic && !self::matchesCloudSsh($carrier, $vm, $this->narwhal->forwards($vm['id']))) {
             throw new Failure('旧机 SSH 入口与供应商实例不符', 409, 'REFUND_IDENTITY_CHANGED');
         }
+    }
+
+    public static function matchesCloudSsh(object $carrier, array $vm, array $live): bool
+    {
+        $connection = Store::unpack($carrier->connection);
+        $ssh = ['transport' => 'tcp', 'guest_port' => 22, 'host_port' => (int) ($connection['port'] ?? 0)];
+        $mappings = array_filter($live, fn ($row) => $row['transport'] === 'tcp' && $row['guest_port'] === 22);
+        return self::address($vm['entry_address']) === ($connection['host'] ?? null)
+            && $carrier->address === $connection['host'] && (int) $carrier->port === $ssh['host_port']
+            && (!$vm['ssh_port'] || $vm['ssh_port'] === $ssh['host_port'])
+            && ($vm['fingerprint'] === '' || hash_equals($carrier->fingerprint, $vm['fingerprint']))
+            && count($mappings) === 1 && in_array($ssh, $mappings, true);
     }
 
     private function matchesOrder(object $carrier, array $vm, ?array $live = null): bool

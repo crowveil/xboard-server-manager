@@ -17,6 +17,20 @@ final class NarwhalTest extends ServerManagerTestCase
 {
     private const URL = 'https://api.fuckip.me/api/v1';
 
+    public function testRefundPreviewPreservesTrafficBlockAndRemainingDays(): void
+    {
+        Http::fake([self::URL.'/vms/fixture/refund-preview' => Http::sequence()
+            ->push(['code' => 0, 'data' => ['refund_amount' => 0, 'remaining_days' => 26, 'traffic_blocked' => true]])
+            ->push(['code' => 0, 'data' => ['refund_amount' => '0.5', 'days_remaining' => 3]])]);
+        $client = new NarwhalClient('FIXTURE_ONLY');
+        $blocked = $client->refundPreview('fixture');
+        self::assertTrue($blocked['traffic_blocked']);
+        self::assertSame(26, $blocked['days_remaining']);
+        $available = $client->refundPreview('fixture');
+        self::assertFalse($available['traffic_blocked']);
+        self::assertSame(3, $available['days_remaining']);
+    }
+
     public function testMarketAndMeasurementsUsePublicApiAndOnlyExposeSelectedPublicFields(): void
     {
         $machine = (string) Str::uuid();

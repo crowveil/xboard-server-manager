@@ -86,6 +86,7 @@ final class Worker
         $debug = $r->debug_until > time();
         $conn = Store::unpack($r->connection);
         $m = null;
+        $offlineCheck = false;
         try {
             $m = $r->machine_id ? ServerMachine::find($r->machine_id) : null;
             if (!$m) {
@@ -120,6 +121,7 @@ final class Worker
                 ? '正在执行配置更新、手动操作或 Debug 采集。'
                 : 'XBoard 心跳缺失或过期，开始 SSH 检查。',
             );
+            $offlineCheck = !$fresh && !$r->action && !$debug && !$r->debug_applied && !$r->observed_fingerprint;
             $remote->connect($conn, $r->fingerprint);
             $connected = true;
             $sample = ContainerLoad::due($r);
@@ -274,6 +276,13 @@ final class Worker
               $conn['host'] ?? '',
               $m?->token ?? '',
             ]);
+            if ($offlineCheck && !$connected && $kind === 'ssh' && $remote->observed() === null) {
+                $restart = NarwhalRestart::afterDisconnect($r, $m, $lease);
+                if (isset($restart['message'])) {
+                    Logs::write($id, $r->instance_id, $restart['message'], 'warn');
+                }
+                $update = $restart + $update;
+            }
             if ($debug) {
                 $detail =
                   ($e instanceof Failure ? $e->reason : '远端任务异常') .

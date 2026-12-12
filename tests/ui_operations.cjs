@@ -14,6 +14,7 @@ const {
   runtimeTemplates,
   loadAssessment,
   location,
+  rebind,
   carrier,
 } = require('./ui_dom.cjs');
 
@@ -486,6 +487,8 @@ test('每个位置显示实际来源，展开后按承载机角色提供操作',
   assert.ok(ui.button('升级 Xboard-Node', current));
   assert.equal(ui.button('退款', current), undefined);
   assert.ok(ui.button('退款', previous));
+  assert.ok(ui.button('切回旧机', previous));
+  assert.equal(ui.button('切回旧机', current), undefined);
   assert.equal(ui.button('编辑 SSH 配置', previous), undefined);
   button.click();
   assert.equal(button.getAttribute('aria-expanded'), 'false');
@@ -649,6 +652,122 @@ test('换走云机显式确认自动卸载退款；后续处理单独展示', as
   await waitFor(() => ui.button('重试任务'));
 });
 
+for (const [name, remove, zero] of [
+  ['切回并保留当前机', false, false],
+  ['切回，有退款才删除当前机', true, false],
+  ['切回，零退款也删除当前机', true, true],
+]) {
+  test('切回独角鲸旧机 · ' + name, async (t) => {
+    const api = mock(({ action }) => (action === 'locations/loc-a' ? response(rebind) : null));
+    const ui = boot(t, api);
+    await ui.click('更多操作');
+    await ui.click('切回旧机');
+    const retire = '旧机接管后删除换下的云实例';
+    const noRefund = '可退金额为 0 时也永久删除该实例';
+    await waitFor(() => ui.label(retire));
+    assert.match(ui.visible().textContent, /当前使用.*#27.*已保留.*#19.*retained\.invalid/);
+    assert.equal(ui.label(retire).checked, false);
+    assert.equal(ui.label(noRefund), undefined);
+    ui.set(retire, true);
+    ui.set(noRefund, true);
+    ui.set(retire, false);
+    assert.equal(ui.label(noRefund), undefined);
+    if (remove) {
+      ui.set(retire, true);
+      assert.equal(ui.label(noRefund).checked, false);
+      if (zero) ui.set(noRefund, true);
+    }
+    assert.equal(ui.button(name).classList.contains('danger-fill'), remove);
+    assert.equal(api.calls.filter((c) => c.method !== 'GET').length, 0);
+    await ui.click(name);
+    await waitFor(() => !ui.doc.querySelector('dialog'));
+    const calls = api.calls.filter((c) => c.method !== 'GET');
+    assert.deepEqual(
+      calls.map((c) => [c.method, c.action]),
+      [['POST', 'locations/loc-a/switch']],
+    );
+    const { request_id, ...body } = calls[0].body;
+    assert.ok(request_id);
+    assert.deepEqual(body, {
+      revision: 4,
+      carrier: { source: 'retained', carrier_id: 'carrier-b' },
+      current_carrier_id: 'carrier-a',
+      retire_previous_cloud: remove,
+      confirm_zero_refund: zero,
+    });
+  });
+}
+
+test('从全部承载机直接切回，换下的自有 SSH 只能保留', async (t) => {
+  const api = mock();
+  const ui = boot(t, api);
+  await ui.go('carriers');
+  await ui.click('切回旧机');
+  await waitFor(() => ui.button('切回并保留当前机'));
+  assert.equal(ui.visible().querySelectorAll('input[type="checkbox"]').length, 0);
+  assert.match(ui.visible().textContent, /自有 SSH 服务器将保留/);
+  await ui.click('切回并保留当前机');
+  const { body } = await waitFor(() => posts(api, 'locations/loc-a/switch')[0]);
+  assert.equal(body.retire_previous_cloud, false);
+  assert.equal(body.confirm_zero_refund, false);
+});
+
+test('只允许已保留的同位置云机切回，打开确认前核对最新绑定', async (t) => {
+  const [current, old] = rebind.carriers;
+  let changed = false;
+  const api = mock(({ action }) =>
+    action === 'locations/loc-a'
+      ? response({
+          location: changed ? { ...rebind.location, revision: 5 } : rebind.location,
+          carriers: [
+            current,
+            old,
+            { ...old, id: 'candidate', lifecycle: 'candidate' },
+            { ...old, id: 'archived', lifecycle: 'archived' },
+            { ...old, id: 'manual', source: 'manual' },
+            { ...old, id: 'missing', native_machine_id: null },
+            { ...old, id: 'foreign', location_id: 'loc-b' },
+          ],
+        })
+      : null,
+  );
+  const ui = boot(t, api);
+  await ui.click('更多操作');
+  await waitFor(() => ui.button('切回旧机'));
+  assert.equal(
+    [...ui.doc.querySelectorAll('button')].filter((b) => b.textContent === '切回旧机').length,
+    1,
+  );
+  changed = true;
+  await ui.click('切回旧机');
+  await waitFor(() => ui.doc.body.textContent.includes('重新读取并核对两台机器'));
+  assert.equal(ui.doc.querySelector('dialog'), null);
+  assert.equal(posts(api, 'locations/loc-a/switch').length, 0);
+});
+
+test('切回清理子任务和重试提示明确显示零退款授权', async (t) => {
+  const operation = {
+    ...task,
+    kind: 'cleanup',
+    parent_id: 'return-a',
+    result: { rebind: true, confirm_zero_refund: true },
+    error: { code: 'SSH_UNAVAILABLE', message: '旧机连接失败' },
+    step: 'queued',
+  };
+  const api = mock(({ action }) => {
+    if (action === 'operations') return response({ items: [operation] });
+    if (action === 'operations/task-a') return response({ operation });
+    return null;
+  });
+  const ui = boot(t, api);
+  await ui.go('settings');
+  assert.match(ui.doc.body.textContent, /删除换下的云机（允许零退款）.*初始检查/);
+  await ui.click('查看任务');
+  await ui.click('重试任务');
+  assert.match(ui.visible().textContent, /允许零退款.*永久删除/);
+  assert.equal(posts(api, 'operations/task-a/retry').length, 0);
+});
+
 test('卸载、退款、单台与全部升级独立确认', async (t) => {
   const api = mock();
   const ui = boot(t, api);
@@ -689,12 +808,33 @@ test('设置 PATCH 不预填密钥且不持久化', async (t) => {
   await ui.click('修改设置');
   const label = '独角鲸 API 密钥（留空不变）';
   assert.equal(ui.label(label).value, '');
+  assert.equal(ui.label('独角鲸离线自动重启').checked, true);
+  ui.set('独角鲸离线自动重启', false);
   ui.set(label, 'synthetic-provider-secret');
   await ui.click('保存');
   await waitFor(() => !ui.doc.querySelector('dialog'));
   assert.deepEqual(api.calls.find((c) => c.method === 'PATCH').body.default_group_ids, ['1']);
+  assert.equal(api.calls.find((c) => c.method === 'PATCH').body.narwhal_auto_restart, false);
   assert.doesNotMatch(ui.doc.documentElement.outerHTML, /synthetic-provider-secret/);
   assert.equal(ui.w.localStorage.length, 1);
+});
+
+test('云面板重启开关回显关闭并可单独启用', async (t) => {
+  const api = mock(({ action, method }) =>
+    action === 'control-settings' && method === 'GET'
+      ? response({ panel_url: 'https://panel.test', narwhal_auto_restart: false })
+      : null,
+  );
+  const ui = boot(t, api);
+  await ui.go('settings');
+  assert.match(ui.doc.body.textContent, /独角鲸离线自动重启已关闭/);
+  await ui.click('修改设置');
+  assert.equal(ui.label('独角鲸离线自动重启').checked, false);
+  ui.set('独角鲸离线自动重启', true);
+  await ui.click('保存');
+  const { body } = await waitFor(() => api.calls.find((c) => c.method === 'PATCH'));
+  assert.equal(body.narwhal_auto_restart, true);
+  assert.equal(body.narwhal_api_key, undefined);
 });
 
 test('编辑自有 SSH 配置时默认保留凭据', async (t) => {
